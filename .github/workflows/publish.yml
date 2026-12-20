@@ -1,13 +1,10 @@
 name: publish
 
-# 走 npm 可信发布（Trusted Publishing / OIDC）：不需要 NPM_TOKEN，也没有一次性验证码。
-# 前置条件（只需配一次）：
-#   npmjs.com → 包 dsh-skydive-win → Settings → Trusted publishing
-#     仓库: lzx6133-cloud-all/dsh-skydive-win
-#     工作流: publish.yml
-# 之后发版：`git tag v1.4.3 && git push origin v1.4.3`（或 Actions 里手动 Run workflow）。
-# 若还没配好可信发布，这个 workflow 会失败在 "npm publish" 一步，CI（ci.yml）不受影响。
-
+# 两条发布路径，任选其一命中即可：
+#  1) 可信发布（Trusted Publishing / OIDC）：npmjs.com → 包 dsh-skydive-win → Settings → Trusted publishing
+#     仓库 lzx6133-cloud-all/dsh-skydive-win，工作流 publish.yml。配好后无需任何 token。
+#  2) 仓库 secret NPM_TOKEN（带 bypass 2FA 的 granular token）：没配可信发布时用它兜底。
+# 已经发布过的版本会自动跳过，不会因为「本地先发过」而让 workflow 变红。
 on:
   push:
     tags: ['v*']
@@ -15,7 +12,7 @@ on:
 
 permissions:
   contents: read
-  id-token: write # OIDC：npm 用它换取一次性发布凭据
+  id-token: write   # 供 OIDC 可信发布换取一次性凭据；用 NPM_TOKEN 时不依赖它
 
 jobs:
   publish:
@@ -43,6 +40,34 @@ jobs:
             node --check $f
           }
 
-      - name: Publish (trusted publishing, with provenance)
+      - name: Check whether this version is already published
+        id: exists
         shell: pwsh
-        run: npm publish --provenance --access public
+        run: |
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $spec = "$($pkg.name)@$($pkg.version)"
+          $found = $null
+          try { $found = (npm view $spec version 2>$null) } catch { $found = $null }
+          if ($found -and "$found".Trim() -eq $pkg.version) {
+            "skip=1" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8
+            "$spec 已在 npm 上，跳过发布" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          } else {
+            "skip=0" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8
+          }
+
+      - name: Publish (trusted publishing first, npm token fallback)
+        if: steps.exists.outputs.skip != '1'
+        shell: pwsh
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          npm publish --provenance --access public
+          if ($LASTEXITCODE -ne 0) {
+            # 可信发布没配好（OIDC 拿不到凭据时会 404）时，用 secret 里的 token 再试一次
+            if ($env:NODE_AUTH_TOKEN) {
+              "credential = 2>/dev/null" | Out-Null
+              npm config set //registry.npmjs.org/:_authToken $env:NODE_AUTH_TOKEN --userconfig "$env:USERPROFILE\.npmrc"
+              npm publish --access public
+            }
+          }
+          if ($LASTEXITCODE -ne 0) { throw "npm publish failed" }
