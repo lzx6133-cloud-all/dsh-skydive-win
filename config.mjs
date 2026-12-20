@@ -46,7 +46,8 @@ export function prepare(choice){
  patches.push({id:'session-persistence-jsonl',config:{root:join(work,'sessions')}},
   {id:'sandbox-policy',config:{mode:'workspace-write'}},{id:'approval',config:{policy:'ask'}},
   {id:'session-title-llm',disabled:true})
- if(enabled)patches.push({insert:[{id:'cua-provider-registry',name:'@deepseek-ai/dsh-computer-use'},
+ if(enabled)patches.push({insert:[{id:'skydive-observer',name:new URL('./observer.mjs',import.meta.url).href},
+   {id:'cua-provider-registry',name:'@deepseek-ai/dsh-computer-use'},
    {id:'cua-windows',name:'@deepseek-ai/dsh-cua-windows',config:{blockSystemInput:cua?.config?.blockSystemInput!==false,requireSystemInputApproval:true,approvalTimeoutMs:120000}}]})
  mkdirSync(work,{recursive:true})
  const patch=join(work,'panel.yml')

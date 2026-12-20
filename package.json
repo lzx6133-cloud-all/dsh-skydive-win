@@ -1,6 +1,6 @@
-﻿{
+{
   "name": "dsh-skydive-win",
-  "version": "1.4.6",
+  "version": "2.0.0",
   "description": "Windows 置顶电脑助手，跟随主窗口模型，独立会话和授权卡片，语音命令默认关闭。",
   "type": "module",
   "icon": "./whale-256.png",
@@ -38,6 +38,7 @@
     "client.js",
     "config.mjs",
     "desktop.mjs",
+    "observer.mjs",
     "cordis.patch.yml",
     "integrity.json",
     "HarnessPanel.exe",

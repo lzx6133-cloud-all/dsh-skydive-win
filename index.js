@@ -72,6 +72,12 @@ export function apply(ctx){
      if(panel!==p||closed)return
      let cmd;try{cmd=JSON.parse(line)}catch{return}
      if(cmd.kind==='visibility'){visible=cmd.visible===true;return}
+     if(cmd.kind==='takeover'){
+       if(cmd.sid!==task.sid)return
+       settle(null,'已取消发送')
+       task.stop(true);task.state('已接管 · 自动操作已停止')
+       return
+     }
      if(cmd.kind==='answer'){task.answer(cmd);return}
      if(!['send','stop','new'].includes(cmd.kind))return
      const error=requestModel?'正在读取当前模型':cmd.sid!==task.sid?'会话已变化，请重试':task.busy&&cmd.kind!=='stop'?'正在执行，请先停止':''
@@ -125,6 +131,7 @@ export function apply(ctx){
         if(signal.aborted)cancel();else signal.addEventListener('abort',cancel,{once:true})
       })
     }
+    if(p.op==='warm'&&active&&visible&&p.model?.provider&&p.model.model)task.warm(p.model)
     if(p.op==='selection'&&active&&requestModel&&requestModel.ticket===p.ticket){
       let choice=p.model
       if(choice===null)try{choice=defaultSelection()}catch{}

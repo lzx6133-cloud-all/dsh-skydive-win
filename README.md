@@ -11,6 +11,14 @@
 - 平台：**Windows 10/11（x64）**。面板是 WPF（.NET Framework 4.8 自带），不需要额外运行时。
 - 宿主：DeepSeek Harness **≥ 0.3.0-rc.4**（desktop profile）。
 
+## 2.0 使用说明
+
+- 点击鲸鱼打开后预热当前模型的 SDK 进程。预热不会发出指令，切换模型后会重新连接。
+- 右键勾选「连续对话」后，浮窗在前台时听写。识别出文字后停顿约 1.35 秒自动发送，置信度低于 0.80、修改草稿或离开前台时不会自动提交当前文字。按 Esc 退出。语音识别可能出错，请在安静环境使用。
+- 「朗读回复」独立开关，最多朗读前 240 字，可能被周围人听到。仅开启朗读不会启动麦克风。连续对话期间，执行任务和朗读时只识别停止口令，授权卡片需手动操作。
+- 点「接管」、按 Esc 或使用全局 Ctrl + Alt + F8 可中止当前助手进程。已执行的动作不会撤销，外部应用启动的独立任务可能继续。热键被占用时使用按钮。
+- 步骤按工具调用计数，应用名、图标及窗口内坐标按宿主提供的信息显示。脉冲显示在浮窗内。完成后显示短提示。
+
 ## 装什么
 
 侧边栏底部多一个鲸鱼图标；点开是浮窗，右键是菜单（显示 / 隐藏 / 退出）。
@@ -27,7 +35,7 @@ dsh plugin --profile desktop add dsh-skydive-win
 
 装完重启 DeepSeek Harness，插件页里启用 **SkyDive Panel**，侧边栏底部就会出现图标。
 
-> pnpm 12 自带发布时效策略（`minimumReleaseAge`）：刚发布几分钟的版本会被暂时压住，上面这条命令可能装到略旧的版本。要锁定版本就写全号，例如 `dsh plugin --profile desktop add dsh-skydive-win@1.4.5`。
+> pnpm 12 自带发布时效策略（`minimumReleaseAge`）：刚发布几分钟的版本会被暂时压住，上面这条命令可能装到略旧的版本。要锁定版本就写全号，将包名写成 `dsh-skydive-win@已发布版本号`。
 
 > 面板依赖主程序的 CLI：`%LOCALAPPDATA%\Programs\DeepSeek Harness\resources\app\dsh\...`。装到非默认位置时 `config.mjs` 里的 `cli` 路径需要跟着改。
 
@@ -88,7 +96,7 @@ powershell -File build.ps1      # 用系统自带 csc.exe 编译 panel.cs → Ha
 - 只支持 **Windows**，只支持主程序里配成 `llm-pi-ai` 自定义 provider 的模型（`apiKeyEnv` 形式的凭据）；
 - 子会话固定使用 `desktop` profile 的沙箱与审批配置，不改主程序设置；
 - 面板与插件之间靠 stdin/stdout 的 JSON 行通信，面板崩溃只影响浮窗，不影响主程序会话；
-- 语音、多窗口协作、拖拽文件进浮窗都还没有。
+- 暂不支持多窗口协作和拖拽文件进浮窗。语音采用本地分轮听写，部分机器的识别置信度偏低，可能经常需要手动发送。
 
 ## 致谢
 

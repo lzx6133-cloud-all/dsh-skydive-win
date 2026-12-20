@@ -15,7 +15,7 @@ const task=new DesktopTask(m=>{
  if(!turn1&&/OK/i.test(m.reply)){
   turn1=true
   console.log('turn1',JSON.stringify(m.reply.slice(0,60)),'sid',task.sid)
-  task.stop()
+  task.stop(true)
   console.log('stopped, resume-flag',task.resume)
   setTimeout(()=>task.send('刚才让你记的数字是多少？只回数字。'),300)
   return
@@ -28,5 +28,6 @@ const task=new DesktopTask(m=>{
  }
 },{model,provider,reasoningEffort},s=>console.error('LOG',s))
 
+task.warm({model,provider,reasoningEffort})
 task.send('记住数字 417。只回一句 OK。')
 setTimeout(()=>finish(2,'timeout turn1='+turn1+' turn2='+turn2),180000)

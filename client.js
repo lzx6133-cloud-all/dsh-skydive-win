@@ -31,6 +31,8 @@ window.__ModuleLoader__.load({
       if(polling)return
       polling=true
       try{
+        const model=selectedModel()
+        if(model)await call('panel',{op:'warm',model})
         while(!abort.signal.aborted){
           const info=await call('panel',{op:'wait'})
           if(!info.active)break

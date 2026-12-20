@@ -6,17 +6,34 @@ const policy='你是浮窗电脑助手。优先帮助用户操作电脑。可按
 // 提示词超过这个时间没有任何事件，就认为模型或连接卡死，主动收尾，避免浮窗永远停在“正在处理…”。
 const PROMPT_TIMEOUT=Number(process.env.SKYDIVE_PROMPT_TIMEOUT_MS)||600000
 const MAX_REPLY=4000
+// Only pass fixed action labels to the panel. Code, file paths and typed values stay private.
+export function activity(data){
+ const name=String(data.name||'')
+ if(name.startsWith('cua')){
+  let args=data.arguments
+  if(typeof args==='string')try{args=JSON.parse(args)}catch{args=null}
+  const code=typeof args?.code==='string'?args.code:''
+  const labels={click:'点击控件',drag:'拖动',scroll:'滚动',pressKey:'按键',typeText:'输入文本',setValue:'填写内容',paste:'粘贴',getAXState:'查看界面',getScreenshot:'截取窗口',getApp:'定位应用',getState:'查看桌面'}
+  const steps=[]
+  for(const [,method] of code.matchAll(/\.(\w+)\s*\(/g)){
+   if(Object.hasOwn(labels,method)&&!steps.includes(labels[method]))steps.push(labels[method])
+  }
+  return {icon:steps.includes('点击控件')?'click':'screen',label:steps.slice(-3).join(' · ')||'操作电脑'}
+ }
+ const labels={ask_user_question:'等待回答',read:'读取文件',write:'写入文件',edit:'编辑文件',bash:'运行命令',apply_patch:'修改文件',search:'搜索'}
+ return {icon:'tool',label:Object.hasOwn(labels,name)?labels[name]:'调用 '+name.slice(0,34)}
+}
 export class DesktopTask{
  constructor(post,model,log=()=>{}){
   this.post=post;this.choice=model;this.log=log;this.sid='session-'+randomUUID()
   this.questions=[];this.reply='';this.status='就绪'
   this.resume=false;this.prompted=false;this.stderr=''
   // 请求号必须单调递增：固定用 1..4 时，叠加的 prompt/resume 会撞号，响应归属就错了。
-  this.seq=0;this.pending=new Map()
+  this.steps=0;this.inflight=new Map();this.seq=0;this.pending=new Map()
  }
  state(status=this.status){
   this.status=status
-  this.post({kind:'state',sid:this.sid,model:[this.choice?.model,this.choice?.reasoningEffort].filter(Boolean).join(' / '),title:'电脑操作',busy:!!this.busy,status,reply:this.reply})
+  this.post({kind:'state',sid:this.sid,model:[this.choice?.model,this.choice?.reasoningEffort].filter(Boolean).join(' / '),title:'电脑操作',busy:!!this.busy,status,reply:this.reply,steps:this.steps,activity:[...this.inflight.values()].at(-1),finished:this.finished===true})
  }
  write(obj){
   if(this.child?.stdin.writable)this.child.stdin.write(JSON.stringify({jsonrpc:'2.0',...obj})+'\n')
@@ -34,7 +51,7 @@ export class DesktopTask{
  }
  shutdown(keep){
   clearTimeout(this.timeout);clearTimeout(this.watch)
-  const p=this.child;this.child=null;this.ready=false;this.busy=false;this.questions=[];this.pending.clear()
+  const p=this.child;this.child=null;this.ready=false;this.busy=false;this.questions=[];this.pending.clear();this.inflight.clear();this.warming=false;this.finished=false
   if(p){
    try{
     if(p.stdin.writable){
@@ -50,13 +67,38 @@ export class DesktopTask{
  }
  close(){this.shutdown(false)}
  /** 用户点“停止”：只结束子进程，保留会话 id，下次发送时 session/resume 接回同一段对话。 */
- stop(){this.clearWatch();this.resume=this.prompted;this.shutdown(true)}
+ stop(immediate=false){
+  const child=this.child
+  this.clearWatch();this.resume=this.prompted;this.shutdown(true)
+  if(immediate&&child?.exitCode===null)try{child.kill()}catch{}
+ }
+ operation(event){
+  if(event.ready){this.observing=true;return}
+  if(event.sessionId!==this.sid||!this.busy||this.questions.length)return
+  const actions=[...this.inflight.values()].filter(item=>item.icon!=='tool')
+  if(actions.length!==1)return
+  const [step]=actions
+  if(event.label){
+   step.app=event.app
+   step.label=[event.app,event.label].filter(Boolean).join(' · ')
+   step.icon=event.icon
+  }else if(Number.isFinite(event.x)&&Number.isFinite(event.y)){
+   step.label+=' ('+event.x+', '+event.y+')'
+  }else return
+  this.state(step.label)
+ }
+ warm(model){
+  if(this.child||this.busy||this.prompted||!model)return
+  this.choice=model;this.warming=true
+  try{this.start()}catch{this.shutdown(false)}
+ }
  clearWatch(){clearTimeout(this.watch);this.watch=null}
  describe(error){
   const detail=error?.message||error?.code||String(error)
   return detail+(this.stderr?' · DSH: '+this.stderr.slice(-300):'')
  }
  fail(message){
+  if(this.warming&&!this.busy){this.shutdown(false);return}
   const keep=this.prompted
   this.log('task-fail')
   this.clearWatch()
@@ -65,6 +107,7 @@ export class DesktopTask{
   this.reply=String(message).slice(0,400);this.state('执行中断')
  }
  start(){
+  this.observing=false
   const {patch,...choice}=prepare(this.choice)
   const cwd=this.choice?.cwd||work;this.choice={...choice,cwd}
   const p=this.child=spawn(node,[cli,'--profile','sdk','--patch',patch],{cwd,windowsHide:true,stdio:['pipe','pipe','pipe'],env:nodeEnv})
@@ -77,7 +120,11 @@ export class DesktopTask{
   p.stdin.on('error',fail)
   this.timeout=setTimeout(fail,35000)
   this.stderr=''
-  p.stderr.on('data',chunk=>{this.stderr=(this.stderr+String(chunk)).slice(-1200)})
+  createInterface({input:p.stderr}).on('line',line=>{
+   if(this.child!==p)return
+   if(!line.startsWith('SKYDIVE_EVENT ')){this.stderr=(this.stderr+line).slice(-1200);return}
+   try{this.operation(JSON.parse(line.slice(14)))}catch{}
+  })
   createInterface({input:p.stdout}).on('line',line=>this.handleLine(line,p))
   this.rpc('init','initialize',{cwd,...choice,approvalRequests:true,capabilities:{userQuestions:true}})
  }
@@ -98,6 +145,7 @@ export class DesktopTask{
    }
    if(label==='init'){
     clearTimeout(this.timeout);this.ready=true;this.stderr=''
+    if(this.warming){this.warming=false;if(!this.busy){this.state('就绪');return}}
     if(this.resume){this.arm();this.rpc('resume','session/resume',{sessionId:this.sid})}
     else this.prompt()
     return
@@ -107,20 +155,21 @@ export class DesktopTask{
    if(label==='wait'){
     this.clearWatch();this.busy=false;this.questions=[];this.post({kind:'dismiss'})
     if(!this.reply)this.reply='本次未收到操作结果。'
-    this.state('就绪');return
+    this.inflight.clear();this.finished=!this.turnError;this.state(this.turnError?'执行失败':'就绪');return
    }
   }catch{this.fail('电脑操作协议解析失败')}
  }
  send(text,model=this.choice){
   if(model){
    const changed=['provider','model','reasoningEffort'].some(k=>model[k]!==this.choice?.[k])
-   if(this.child&&changed)this.stop()
+   if(this.child&&(changed||(!this.prompted&&this.choice?.cwd&&(model.cwd||work)!==this.choice?.cwd)))this.stop()
    // Existing conversations keep their working directory when the main tab changes.
    this.choice={...model,cwd:this.prompted?this.choice?.cwd:model.cwd}
   }
+  this.turnError=false;this.finished=false;this.steps=0;this.inflight.clear()
   this.busy=true;this.reply='';this.text=text
   this.state(this.ready?'正在处理…':'正在连接电脑操作服务…')
-  try{if(!this.child)this.start();else this.prompt()}catch(e){this.fail(e.message)}
+  try{if(!this.child)this.start();else if(!this.warming)this.prompt()}catch(e){this.fail(e.message)}
  }
  prompt(){
   this.prompted=true
@@ -142,7 +191,17 @@ export class DesktopTask{
   }
   if(method!=='session.event'||this.questions.length)return
   const e=p.event,d=e.data
-  if(e.type==='tool/call')this.state(d.name==='ask_user_question'?'等待回答…':d.name.startsWith('cua')?'正在操作电脑…':'正在调用 '+d.name)
+  if(p.sessionId&&p.sessionId!==this.sid)return
+  if(e.type==='tool/call'){
+   const entry={...activity(d),step:++this.steps}
+   this.inflight.set(d.callId,entry)
+   this.state(entry.label)
+  }
+  if(e.type==='tool/result'){
+   this.inflight.delete(d.message?.toolCallId)
+   this.state(d.message?.isError?'操作未成功 · 正在检查':'正在核对结果…')
+  }
+  if(e.type==='turn/end')this.turnError=d.reason?.kind==='error'
   if(e.type==='step/start')this.state('正在处理…')
   if(e.type==='assistant/message'){
    const answer=d.message.content.filter(x=>x.type==='text').map(x=>x.text).join('\n')
@@ -163,7 +222,8 @@ export class DesktopTask{
   const title=notice?'电脑操作说明':app&&name?'允许控制「'+name+'」吗？':system?'允许使用系统鼠标和键盘吗？':req.approval?'允许调用 '+q.question+' 吗？':q.question
   const detail=notice?'助手会在访问应用前请求授权，优先在后台操作。可随时点停止按钮中断。':app?'本次会话中可启动、读取、截图和操作该应用。屏幕内容可能发送给当前模型。':intent?.display?.detail?.zh||q.detail||''
   this.state(secure?'需要你确认':'需要你回答')
-  this.post({kind:'question',token:req.token,title,detail,secure,options:secure?[]:(q.options||[]).map(o=>o.label),multi:!!q.multiSelect,yes:notice?'知道了':req.approval?'允许一次':'本次会话允许',no:notice?'取消':'拒绝'})
+  const icon=app&&typeof intent.subject?.icon==='string'&&intent.subject.icon.length<150000&&intent.subject.icon.startsWith('data:image/png;base64,')?intent.subject.icon:undefined
+  this.post({kind:'question',appName:app?name:undefined,icon,token:req.token,title,detail,secure,options:secure?[]:(q.options||[]).map(o=>o.label),multi:!!q.multiSelect,yes:notice?'知道了':req.approval?'允许一次':'本次会话允许',no:notice?'取消':'拒绝'})
  }
  answer(m){
   const req=this.questions[0]

@@ -19,8 +19,14 @@
 <Grid><Grid Margin="14" Name="Surface">
 <Border Background="#F2EDF6FA" BorderBrush="#B0FFFFFF" BorderThickness="1" CornerRadius="18"><Border.Effect><DropShadowEffect ShadowDepth="3" Opacity=".21" BlurRadius="11" Direction="270"/></Border.Effect></Border>
 <StackPanel Margin="3,2">
-<Grid Name="Bar" Background="Transparent" Cursor="SizeAll" Visibility="Collapsed">
-<TextBlock Name="Status" Margin="12,7,10,4" HorizontalAlignment="Left" VerticalAlignment="Center" Foreground="#555B61" FontSize="12" TextTrimming="CharacterEllipsis"/>
+<Grid Name="Bar" Background="Transparent" Cursor="SizeAll" MinHeight="34" Visibility="Collapsed">
+<Grid Width="18" Height="18" HorizontalAlignment="Left" Margin="8,2,0,0">
+ <Ellipse Name="Pulse" Fill="#90B6FF" Opacity="0"/>
+ <Image Name="AppIcon" Visibility="Collapsed" Width="16" Height="16"/>
+ <TextBlock Name="Mark" FontFamily="Segoe MDL2 Assets" FontSize="13" Text="&#xE770;" Foreground="#315EC7" VerticalAlignment="Center" HorizontalAlignment="Center"/>
+</Grid>
+<Button Name="Take" HorizontalAlignment="Right" Margin="0,3,5,0" Style="{StaticResource Pill}" Background="#DCE7FC" Foreground="#214A98" Height="25" Padding="10,0" Content="接管" ToolTip="停止自动操作并接管电脑" Visibility="Collapsed"/>
+<TextBlock Name="Status" Margin="30,8,68,6" HorizontalAlignment="Left" VerticalAlignment="Center" Foreground="#555B61" FontSize="12" TextTrimming="CharacterEllipsis"/>
 </Grid>
 <StackPanel Name="Body">
 <TextBox Name="Reply" FontFamily="Microsoft YaHei UI" Visibility="Collapsed" Margin="10,11,10,8" MaxHeight="158" IsReadOnly="True" />
@@ -46,7 +52,7 @@
 <Grid.ColumnDefinitions><ColumnDefinition Width="0"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
 <Border Name="Grip" Background="Transparent" Grid.Column="1" Width="10" HorizontalAlignment="Left" Cursor="SizeAll"/>
 <Grid Grid.Column="1" Margin="9,0,1,0">
-<TextBlock Name="Hint" Text="Control computer" Margin="3,0,0,0" VerticalAlignment="Center" Foreground="#53575A" IsHitTestVisible="False"/>
+<TextBlock Name="Hint" Text="输入电脑指令" Margin="3,0,0,0" VerticalAlignment="Center" Foreground="#53575A" IsHitTestVisible="False"/>
 <TextBox Name="Input" Padding="0,4" FontSize="13" VerticalContentAlignment="Center" MinHeight="32" MaxHeight="106" AcceptsReturn="True" ToolTip="Enter 发送 · Shift + Enter 换行" AutomationProperties.Name="输入指令"/>
 </Grid>
 <Button Width="30" Height="30" Name="Voice" Grid.Column="2" ToolTip="语音输入" AutomationProperties.Name="语音输入"><Grid><Path Name="MicIcon" StrokeThickness="1.2" Stretch="Uniform" Width="12" Height="15" Data="M5,4 A3.5,3.5 0 0 1 12,4 V10 A3.5,3.5 0 0 1 5,10 Z M1.5,9.5 A7,7 0 0 0 15.5,9.5 M8.5,16.5 V20"/></Grid></Button>
@@ -57,8 +63,8 @@
 <Border Background="#F720252B" CornerRadius="16" Padding="16,14" BorderBrush="#3FFFFFFF" BorderThickness="1">
 <Border.Effect><DropShadowEffect ShadowDepth="3" Opacity=".24" BlurRadius="12" Direction="270"/></Border.Effect>
 <StackPanel>
-<TextBlock Text="Skydive 装好了" Foreground="#FFFFFF" FontSize="15" FontWeight="SemiBold" FontFamily="Microsoft YaHei UI"/>
-<TextBlock Margin="0,7,0,0" FontSize="12" FontFamily="Microsoft YaHei UI" TextWrapping="Wrap" Foreground="#C6CFD7" Text="按 Ctrl + Alt + 空格唤起。语音命令默认关闭，可在浮窗右键菜单开启。"/>
+<TextBlock Text="Skydive 2.0" Foreground="#FFFFFF" FontSize="15" FontWeight="SemiBold" FontFamily="Microsoft YaHei UI"/>
+<TextBlock Margin="0,7,0,0" FontSize="12" FontFamily="Microsoft YaHei UI" TextWrapping="Wrap" Foreground="#C6CFD7" Text="右键可开启连续对话和朗读，默认关闭。执行时点「接管」或按 Ctrl + Alt + F8 停止操作。"/>
 <StackPanel Orientation="Horizontal" Margin="0,13,0,0">
 <Button Name="Star" Style="{StaticResource Pill}" Background="#FF2F6FED" Content="★  GitHub 点个 star"/>
 <Button Name="Start" Style="{StaticResource Pill}" Margin="8,0,0,0" Content="直接开始"/>

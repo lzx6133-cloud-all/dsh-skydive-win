@@ -11,6 +11,14 @@ public static class VoiceTests {
     var other=new[]{U(new[]{0x5141,0x8BB8}),U(new[]{0x540C,0x610F}),U(new[]{0x597D}),U(new[]{0x786E,0x8BA4}),U(new[]{0x4E0D,0x8981,0x786E,0x8BA4,0x6388,0x6743}),U(new[]{0x786E,0x8BA4,0x6388,0x6743,0x5417})};
     foreach(string s in other)
       if(VoicePolicy.Decide(s,1,true,true,true)!=null)throw new Exception(s);
+    if(!VoicePolicy.CanSend("go","go",0.9f,true,true)
+       || VoicePolicy.CanSend("edit","go",1,true,true)
+       || VoicePolicy.CanSend("go","go",0.7f,true,true)
+       || VoicePolicy.CanSend("go","go",1,false,true)
+       || VoicePolicy.CanSend("go","go",1,true,false)
+       || VoicePolicy.CanSend("","",1,true,true)
+       || VoicePolicy.CanSend(VoicePolicy.Grant,VoicePolicy.Grant,1,true,true)
+       || VoicePolicy.CanSend(deny[0],deny[0],1,true,true))throw new Exception("continuous");
     var grant=U(new[]{0x786E,0x8BA4,0x6388,0x6743});
     for(int i=0;i<16;i++){
       bool a=(i&1)!=0,b=(i&2)!=0,c=(i&4)!=0,d=(i&8)!=0;
@@ -21,4 +29,4 @@ public static class VoiceTests {
 }
 "@)
 [VoiceTests]::Run()
-'Voice policy 42 checks OK'
+'Voice policy 50 checks OK'

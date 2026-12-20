@@ -142,3 +142,46 @@ test('fold counts only omitted text and never duplicates the tail',()=>{
  assert.ok(result.length<=4000&&result.endsWith('Z'))
  assert.equal(result.match(/X/g).length+1+Number(result.match(/\d+/)[0]),4001)
 })
+
+import {observe} from '../observer.mjs'
+test('native observer forwards operation metadata without typed values',()=>{
+ const listeners={},messages=[]
+ observe({on:(name,fn)=>listeners[name]=fn},m=>messages.push(m))
+ listeners['cua/operation-submit']({sessionId:'demo',method:'click',target:{appName:'Notes'}})
+ listeners['cua/operation-prepare']({sessionId:'demo',input:{type:'text',text:'secret'}})
+ listeners['cua/operation-prepare']({sessionId:'demo',input:{type:'pointer',x:24,y:57}})
+ assert.deepEqual(messages,[{sessionId:'demo',app:'Notes',label:'点击',icon:'click'},{sessionId:'demo',x:24,y:57}])
+})
+test('prewarm never prompts before a user sends and accepts a queued first turn',()=>{
+ for(const queued of [false,true]){
+  const {task,sent}=harness()
+  task.warming=true
+  task.rpc('init','initialize',{})
+  if(queued)task.send('first')
+  assert.equal(sent.length,1)
+  task.handleLine(JSON.stringify({id:1,result:{}}))
+  assert.equal(sent.length,queued?2:1)
+  assert.equal(task.prompted,queued)
+  if(!queued)task.send('first')
+  assert.equal(sent.at(-1).method,'session/prompt')
+  task.close()
+ }
+})
+test('activity stays local to this turn and takeover ignores late events',()=>{
+ const {task,posted}=harness()
+ task.busy=true;task.prompted=true
+ const child=task.child
+ let killed=false
+ child.kill=()=>{killed=true}
+ const event={method:'session.event',params:{sessionId:task.sid,event:{type:'tool/call',data:{callId:'a',name:'cua_run_code',arguments:JSON.stringify({code:'app.click(1);app.typeText("secret")'})}}}}
+ task.receive(event)
+ assert.equal(posted.at(-1).activity.icon,'click')
+ assert.ok(!JSON.stringify(posted).includes('secret'))
+ task.operation({sessionId:task.sid,app:'Notes',label:'Click',icon:'click'})
+ assert.equal(posted.at(-1).activity.label,'Notes · Click')
+ task.stop(true)
+ assert.ok(killed&&task.resume&&!task.busy)
+ const count=posted.length
+ task.handleLine(JSON.stringify(event),child)
+ assert.equal(posted.length,count)
+})

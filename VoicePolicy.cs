@@ -14,6 +14,11 @@ internal static class VoicePolicy {
         return null;
     }
 
+    internal static bool CanSend(string draft, string recognized, float score, bool active, bool idle) {
+        return active && idle && score >= 0.80f && !String.IsNullOrWhiteSpace(recognized)
+            && draft == recognized && recognized != Grant && Array.IndexOf(Denials, recognized) < 0;
+    }
+
     internal static bool ShouldListen(bool optedIn, bool visible, bool dictating, bool welcome) {
         return optedIn && visible && !dictating && !welcome;
     }
