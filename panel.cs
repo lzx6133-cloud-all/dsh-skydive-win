@@ -194,12 +194,21 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
   if(t=="退出"){QuitPanel();return;}
   if(Hit(t,new string[]{"唤起","显示"})){Reveal();return;}
   }
+ static string Ver(){
+  try{
+   var m=System.Text.RegularExpressions.Regex.Match(File.ReadAllText(Path.Combine(root,"package.json")),"\"version\"\\s*:\\s*\"([^\"]+)\"");
+   return m.Success?m.Groups[1].Value.Trim():"";
+  }catch(Exception){return "";}
+  }
+ bool WelcomeSeen(){
+  try{return File.Exists(welcomeMark)&&File.ReadAllText(welcomeMark).Trim()==Ver();}catch(Exception){return false;}
+  }
  void ShowWelcome(bool once){
-  if(once&&File.Exists(welcomeMark))return;
+  if(once&&WelcomeSeen())return;
   welcome.Visibility=Visibility.Visible;Layout();
   }
  void CloseWelcome(){
-  try{Directory.CreateDirectory(Path.GetDirectoryName(welcomeMark));File.WriteAllText(welcomeMark,"1");}catch(Exception){}
+  try{Directory.CreateDirectory(Path.GetDirectoryName(welcomeMark));File.WriteAllText(welcomeMark,Ver().Length>0?Ver():"1");}catch(Exception){}
   welcome.Visibility=Visibility.Collapsed;Layout();input.Focus();
   }
   void Run(){
