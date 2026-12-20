@@ -28,7 +28,7 @@ jobs:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
 
-      - name: Guard: tag must match package.json version
+      - name: "Guard: tag must match package.json version"
         shell: pwsh
         run: |
           $pkg = (Get-Content package.json -Raw | ConvertFrom-Json).version
