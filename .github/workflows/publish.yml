@@ -79,4 +79,20 @@ jobs:
               npm publish --access public
             }
           }
-          if ($LASTEXITCODE -ne 0) { throw "npm publish failed" }
+          if ($LASTEXITCODE -ne 0) {
+            # A local publish that won the race leaves nothing to do here: npm answers
+            # E409 "cannot publish over previously staged version" or E403 "cannot
+            # publish over the previously published version". Treat that as published
+            # only if the registry really has this exact version.
+            $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+            $published = $null
+            for ($i = 0; $i -lt 6 -and "$published".Trim() -ne $pkg.version; $i++) {
+              if ($i -gt 0) { Start-Sleep -Seconds 10 }
+              $published = $null
+              npm view "$($pkg.name)@$($pkg.version)" version 2>$null | ForEach-Object { $published = $_ }
+            }
+            $global:LASTEXITCODE = 0
+            if ("$published".Trim() -ne $pkg.version) { throw "npm publish failed" }
+            "$($pkg.name)@$($pkg.version) 已由本地发布完成，本次跳过" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+            Write-Host "already published: $($pkg.name)@$($pkg.version)"
+          }
