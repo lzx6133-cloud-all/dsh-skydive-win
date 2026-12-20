@@ -1,0 +1,48 @@
+name: publish
+
+# 走 npm 可信发布（Trusted Publishing / OIDC）：不需要 NPM_TOKEN，也没有一次性验证码。
+# 前置条件（只需配一次）：
+#   npmjs.com → 包 dsh-skydive-win → Settings → Trusted publishing
+#     仓库: lzx6133-cloud-all/dsh-skydive-win
+#     工作流: publish.yml
+# 之后发版：`git tag v1.4.3 && git push origin v1.4.3`（或 Actions 里手动 Run workflow）。
+# 若还没配好可信发布，这个 workflow 会失败在 "npm publish" 一步，CI（ci.yml）不受影响。
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # OIDC：npm 用它换取一次性发布凭据
+
+jobs:
+  publish:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Guard: tag must match package.json version
+        shell: pwsh
+        run: |
+          $pkg = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $tag = "${{ github.ref_name }}".TrimStart('v')
+          if ($pkg -ne $tag) { throw "tag v$tag does not match package.json version $pkg" }
+          "publishing $pkg" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+
+      - name: Syntax check
+        shell: pwsh
+        run: |
+          foreach ($f in 'index.js','client.js','config.mjs','desktop.mjs') {
+            node --check $f
+          }
+
+      - name: Publish (trusted publishing, with provenance)
+        shell: pwsh
+        run: npm publish --provenance --access public

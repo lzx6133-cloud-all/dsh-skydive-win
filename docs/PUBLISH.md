@@ -71,3 +71,17 @@ dsh-market 的截图：README 里放图就会被自动抽取（`docs/assets/*.pn
 npm unpublish dsh-skydive-win@1.3.0 --force   # 24 小时内；之后用 npm deprecate 代替
 npm deprecate dsh-skydive-win@1.3.0 "broken build, use 1.3.1"
 ```
+## 7. 免交互发布（npm 可信发布 / OIDC）
+
+账号 2FA 用的是安全密钥，`npm publish` / `npm stage approve` 每次都要本人在浏览器按一次，
+无法在脚本里代劳。长期解法是把发布搬到 CI，用 OIDC 换取一次性凭据，全程零验证码：
+
+1. npmjs.com → 包 `dsh-skydive-win` → **Settings → Trusted publishing**，填
+   仓库 `lzx6133-cloud-all/dsh-skydive-win`、工作流 `publish.yml`；
+2. 之后发版只要打标签：`git tag v1.4.3 && git push origin v1.4.3`；
+3. `.github/workflows/publish.yml` 会校验 tag 与 `package.json` 版本一致，然后
+   `npm publish --provenance`（带来源证明签名），不需要任何 `NPM_TOKEN`。
+
+还没配可信发布时，可用过渡方案：npm 后台新建 **Granular Access Token**，勾选
+`Allow this token to bypass 2FA`，写进 `~/.npmrc` 的 `//registry.npmjs.org/:_authToken=`，
+`npm publish` 即可一条命令到底（该通道对"直接发布"的封禁 2027-01 生效）。
