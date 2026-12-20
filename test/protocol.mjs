@@ -185,3 +185,94 @@ test('activity stays local to this turn and takeover ignores late events',()=>{
  task.handleLine(JSON.stringify(event),child)
  assert.equal(posted.length,count)
 })
+
+// ---- 实时语音：执行中 steer、打断 cancel、空闲回退 ----
+function live(){
+ const {task,sent,posted}=harness()
+ const ops=[]
+ task.child.send=m=>ops.push(m)
+ task.ready=true;task.busy=true;task.prompted=true
+ return {task,sent,posted,ops}
+}
+
+test('执行中的补充指令走 steer，绝不另起一轮 prompt',()=>{
+ const {task,sent,ops,posted}=live()
+ assert.equal(task.steer('找到文件传输助手'),true)
+ assert.equal(ops.length,1)
+ assert.equal(ops[0].op,'steer')
+ assert.equal(ops[0].sid,task.sid)
+ assert.equal(ops[0].text,'找到文件传输助手')
+ assert.equal(sent.filter(x=>x.method==='session/prompt').length,0,'补充指令不能变成本轮之外的 prompt')
+ assert.equal(task.status,'已收到补充指令')
+ assert.equal(posted.at(-1).status,'已收到补充指令')
+})
+
+test('空闲时没有可插入的回合，steer 直接拒绝',()=>{
+ const {task,ops}=live()
+ task.busy=false
+ assert.equal(task.steer('打开浏览器'),false)
+ assert.equal(ops.length,0)
+})
+
+test('句柄还没就绪时不发 steer',()=>{
+ const {task,ops}=live()
+ task.ready=false
+ assert.equal(task.steer('打开浏览器'),false)
+ assert.equal(ops.length,0)
+})
+
+test('steer 回执 idle 时把这句话补成新一轮，不丢话',()=>{
+ const {task,sent,ops}=live()
+ task.busy=true
+ task.steer('找到文件传输助手')
+ const ack={op:'steer',ok:false,reason:'idle',id:ops[0].id}
+ task.onMessage(ack)
+ const prompt=sent.at(-1)
+ assert.equal(prompt.method,'session/prompt')
+ assert.ok(JSON.stringify(prompt).includes('找到文件传输助手'))
+ assert.equal(task.busy,true,'补发之后应该重新进入执行态')
+})
+
+test('连续两句补充指令保持先后顺序',()=>{
+ const {task,ops}=live()
+ task.steer('先打开微信')
+ task.steer('再找到文件传输助手')
+ assert.deepEqual(ops.map(x=>x.text),['先打开微信','再找到文件传输助手'])
+ assert.ok(ops[1].id>ops[0].id,'第二句必须拿到更大的 id')
+})
+
+test('打断立刻发 cancel，并把状态标成已暂停',()=>{
+ const {task,ops,posted}=live()
+ assert.equal(task.interrupt(),true)
+ assert.equal(ops[0].op,'cancel')
+ assert.equal(ops[0].sid,task.sid)
+ assert.equal(task.status,'已暂停')
+ assert.equal(posted.at(-1).status,'已暂停')
+})
+
+test('打断立刻收尾：子进程结束、busy 归零、会话 id 保留',()=>{
+ const {task,posted}=live()
+ const sid=task.sid
+ task.interrupt()
+ assert.equal(task.child,null)
+ assert.equal(task.busy,false)
+ assert.equal(posted.at(-1).status,'已暂停')
+ assert.equal(task.sid,sid)
+ // 打断后 wait 即使迟到，也不会再把状态改回“执行失败”。
+ const id=task.rpc('wait','session/wait',{sessionId:sid})
+ task.handleLine(JSON.stringify({jsonrpc:'2.0',id,result:{}}))
+ assert.notEqual(posted.at(-1).status,'执行失败')
+})
+
+test('没有子进程时打断是空操作',()=>{
+ const {task}=live()
+ task.child=null
+ assert.equal(task.interrupt(),false)
+})
+
+test('补充指令的空文本和换行不会送进子进程',()=>{
+ const {task,ops}=live()
+ assert.equal(task.steer('  \n '),false)
+ assert.equal(task.steer('打开\n微信'),true)
+ assert.equal(ops[0].text,'打开 微信')
+})

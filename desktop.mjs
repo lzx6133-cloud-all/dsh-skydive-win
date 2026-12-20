@@ -29,7 +29,9 @@ export class DesktopTask{
   this.questions=[];this.reply='';this.status='就绪'
   this.resume=false;this.prompted=false;this.stderr=''
   // 请求号必须单调递增：固定用 1..4 时，叠加的 prompt/resume 会撞号，响应归属就错了。
-  this.steps=0;this.inflight=new Map();this.seq=0;this.pending=new Map()
+   this.steps=0;this.inflight=new Map();this.seq=0;this.pending=new Map()
+   // 实时模式：未确认的插话、排队计数、服务端真实会话 id（与我们发出的引用 id 可能不同）。
+   this.steerPending=new Map();this.steers=0;this.queued=0;this.cancelled=false;this.serverSid=null
  }
  state(status=this.status){
   this.status=status
@@ -65,8 +67,67 @@ export class DesktopTask{
   this.post({kind:'dismiss'})
   if(!keep){this.resume=false;this.prompted=false}
  }
- close(){this.shutdown(false)}
- /** 用户点“停止”：只结束子进程，保留会话 id，下次发送时 session/resume 接回同一段对话。 */
+  close(){this.shutdown(false)}
+  /** 实时插话：把补充指令交给子进程内的 observer，由它喊 agent.steer（步骤边界生效）。 */
+  steer(text){
+   const line=String(text||'').replace(/[\u0000-\u001f]/g,' ').trim()
+   if(!line||!this.child||!this.ready||!this.busy)return false
+   const id=++this.seq
+   this.steerPending.set(id,line)
+   try{this.child.send({op:'steer',sid:this.sid,id,text:line})}catch{this.steerPending.delete(id);return false}
+   this.steers++
+   this.state('已收到补充指令')
+   return true
+  }
+  /** 实时打断：立刻取消当前回合，会话上下文保留，不等模型自己停下来。 */
+  interrupt(){
+   if(!this.child)return false
+   // 先给 observer 一次 cancel 机会（同上下文时能真的中断），再本地收尾：结束子进程但保留会话 id。
+   this.cancelled=true
+   this.questions=[];this.post({kind:'dismiss'})
+   this.clearWatch()
+   try{this.child.send({op:'cancel',sid:this.sid,id:++this.seq})}catch{}
+   this.stop(true)
+   this.state('已暂停')
+   return true
+  }
+  /** 协议级排队：observer 拿不到 Agent 时，用 session/prompt 把这句话排进同一会话。 */
+  followup(text){
+   const line=String(text||'').trim()
+   if(!line||!this.child||!this.ready)return false
+   try{this.rpc('prompt','session/prompt',{sessionId:this.serverSid||this.sid,contentBlocks:[{type:'text',text:'补充指令：'+line}]})}
+   catch(error){this.state('排队失败：'+String(error?.message||error).slice(0,60));return false}
+   this.queued++
+   this.state('已排队，本回合结束后立即执行')
+   return true
+  }
+  /**
+   * SDK 协议没有“步骤边界插话”的入口（session/prompt 只有整轮语义），
+   * 所以实时插话走“立刻接管”：结束当前回合但保留会话，带着原任务+补充继续，
+   * 避免重复执行已完成的部分，也不会把话排到整轮结束之后。
+   */
+  instead(text){
+   const line=String(text||'').replace(/[\u0000-\u001f]/g,' ').trim().slice(0,600)
+   if(!line||!this.prompted)return false
+   this.stop(true)
+   this.resume=true;this.prompted=true
+   this.send('继续原来的任务，不要重复已经完成的部分。补充要求：'+line)
+   this.state('已接管：带着补充要求继续')
+   return true
+  }
+  /** 子进程 observer 的回执：steer 失败就退化成排队，避免话被吞掉。 */
+  onMessage(message,p=this.child){
+   if(!p||this.child!==p||!message||message.op!=='steer')return
+   const text=this.steerPending.get(message.id)
+   this.steerPending.delete(message.id)
+   if(message.ok||!text)return
+   if(message.reason==='idle'&&!this.questions.length){
+    this.busy=false;this.text=text;this.busy=true;this.finished=false;this.steps=0;this.prompt()
+    return
+   }
+   if(message.reason==='no-session')this.instead(text)
+  }
+  /** 用户点“停止”：只结束子进程，保留会话 id，下次发送时 session/resume 接回同一段对话。 */
  stop(immediate=false){
   const child=this.child
   this.clearWatch();this.resume=this.prompted;this.shutdown(true)
@@ -74,7 +135,7 @@ export class DesktopTask{
  }
  operation(event){
   if(event.ready){this.observing=true;return}
-  if(event.sessionId!==this.sid||!this.busy||this.questions.length)return
+   if((event.sessionId!==this.sid&&event.sessionId!==this.serverSid)||!this.busy||this.questions.length)return
   const actions=[...this.inflight.values()].filter(item=>item.icon!=='tool')
   if(actions.length!==1)return
   const [step]=actions
@@ -110,7 +171,10 @@ export class DesktopTask{
   this.observing=false
   const {patch,...choice}=prepare(this.choice)
   const cwd=this.choice?.cwd||work;this.choice={...choice,cwd}
-  const p=this.child=spawn(node,[cli,'--profile','sdk','--patch',patch],{cwd,windowsHide:true,stdio:['pipe','pipe','pipe'],env:nodeEnv})
+  // ipc 通道给子进程里的 observer 用（steer/cancel）；profile 可用 SKYDIVE_PROFILE 覆盖，默认仍是精简的 sdk。
+  const profile=process.env.SKYDIVE_PROFILE||'sdk'
+  const p=this.child=spawn(node,[cli,'--profile',profile,'--patch',patch],{cwd,windowsHide:true,stdio:['pipe','pipe','pipe','ipc'],env:nodeEnv})
+  p.on('message',message=>this.onMessage(message,p))
   const fail=()=>{if(this.child===p)this.fail('电脑操作服务连接失败，请核对模型和插件配置。')}
   p.on('error',fail)
   p.on('exit',code=>{
@@ -151,11 +215,20 @@ export class DesktopTask{
     return
    }
    if(label==='resume'){this.resume=false;this.prompt();return}
-   if(label==='prompt'){this.rpc('wait','session/wait',{sessionId:this.sid});return}
+   if(label==='prompt'){
+    // 服务端可能给会话另发真实 id（我们传的只是引用），后续调用以它为准。
+    const real=m.result?.sessionId
+    if(real&&String(real)!==this.sid&&String(real)!==this.serverSid){this.serverSid=String(real);this.log('server-sid '+this.serverSid)}
+    this.rpc('wait','session/wait',{sessionId:this.serverSid||this.sid})
+    return
+   }
    if(label==='wait'){
+    const paused=this.cancelled
     this.clearWatch();this.busy=false;this.questions=[];this.post({kind:'dismiss'})
     if(!this.reply)this.reply='本次未收到操作结果。'
-    this.inflight.clear();this.finished=!this.turnError;this.state(this.turnError?'执行失败':'就绪');return
+    this.inflight.clear();this.finished=!this.turnError&&!paused
+    this.cancelled=false
+    this.state(paused?'已暂停':this.turnError?'执行失败':'就绪');return
    }
   }catch{this.fail('电脑操作协议解析失败')}
  }
@@ -191,7 +264,7 @@ export class DesktopTask{
   }
   if(method!=='session.event'||this.questions.length)return
   const e=p.event,d=e.data
-  if(p.sessionId&&p.sessionId!==this.sid)return
+ if(p.sessionId&&p.sessionId!==this.sid&&p.sessionId!==this.serverSid)return
   if(e.type==='tool/call'){
    const entry={...activity(d),step:++this.steps}
    this.inflight.set(d.callId,entry)

@@ -2,7 +2,7 @@
 
 把 DeepSeek Harness 放进一个常驻的 Windows 小窗：**独立会话**里提问、让它操作当前窗口、在浮窗里直接回答它的提问和授权请求。主对话不被占用，随时叫出来、随时收起。
 
-> 本项目基于 DeepSeek Harness 的 SDK 协议（`session/prompt`、`session/resume`、`approval/request`、`user-question/ask`）实现，灵感来自 [SkyDive](https://github.com/walidboulanouar/freefall)。**仅授权个人学习、研究与自用**，详见 [LICENSE](LICENSE)。
+> 本项目基于 DeepSeek Harness 的 SDK 协议（`session/prompt`、`session/resume`、`approval/request`、`user-question/ask`）实现，灵感来自 [SkyDive](https://github.com/walidboulanouar/freefall)。插件源码采用 **MIT** 许可，详见 [LICENSE](LICENSE)。
 
 <img src="docs/panel.png" width="440" alt="浮窗回复状态"> <img src="docs/panel-busy.png" width="300" alt="浮窗执行中，右下角为停止按钮">
 
@@ -10,6 +10,48 @@
 
 - 平台：**Windows 10/11（x64）**。面板是 WPF（.NET Framework 4.8 自带），不需要额外运行时。
 - 宿主：DeepSeek Harness **≥ 0.3.0-rc.4**（desktop profile）。
+
+## 2.2 实时语音操控
+
+浮窗右下角多了一个波形按钮。点一次进入**实时语音**：麦克风持续开着，AI 执行的时候你也能继续说话，不用每次按麦克风或点发送。
+
+- **空闲时说话** = 一条新指令，识别完立即发送。
+- **执行中说话** = 立刻接管：结束当前回合但保留会话，带着「原任务 + 补充要求」继续，已完成的步骤不会从头重做。实测一句「补一条要求…」在 83 秒的长任务中途生效。
+- **说「停止」「停一下」「等等」「暂停」「别动」「取消」「算了」「接管」** = 本地立即打断，不等模型判断；会话上下文保留，接着说新指令就接着干。
+- **Esc** = 打断当前任务；实时模式仍然开着，可以继续说。
+- **授权卡片弹出时**只认停止口令，其余语音一律忽略，避免「嗯/好」被当成同意。**朗读回复期间**也只认停止口令，避免扬声器回声被当成新指令。
+- 同一句话 6 秒内只会执行一次；置信度低于 0.62、或只识别到一两个字时，只写进输入框等你核对，不会自动发。
+- 再点一次波形按钮、隐藏浮窗或退出，都会立刻释放麦克风。实时模式需要用户主动开启，启动程序本身不会开麦。
+
+实时模式的两条通路：①子进程内的观察器用 IPC 调 `agent.steer()`/`agent.cancel()`（同上下文时才能真正插到步骤边界）；②拿不到 Agent 句柄时（当前 SDK 精简 profile 就是这种），改用「接管 + 保留会话」——结束本回合、自动 `session/resume`、把补充要求并进原任务继续。宿主升级到能给 SDK 暴露 Agent 句柄后，①会自动生效，界面无需改动。
+
+**已知限制**：DeepSeek Harness 的 SDK 协议只有整轮 `session/prompt` 语义（`session/wait` 收尾），没有「步骤边界注入」的公开方法。所以现在的插话是接管式（几百毫秒内生效、保留上下文、不重复执行），不是严格的「下一步插入」。
+
+## 2.1 离线中文听写
+
+下载 Windows x64 离线完整版 `dsh-skydive-win-2.2.0-offline.tgz`，在下载目录打开 PowerShell。已安装 DSH CLI 的用户可运行
+
+```powershell
+dsh plugin --profile desktop add (Resolve-Path .\dsh-skydive-win-2.2.0-offline.tgz).Path
+```
+
+安装后重启 DeepSeek Harness 并启用插件。离线包自带 Python、语音依赖与 Whisper Small，无需预先下载模型或安装 Python。请为安装和解压预留约 2 GB 空间。离线仅指语音转写，使用电脑助手仍需配置 DSH 模型。
+
+点击鲸鱼打开浮窗会在后台预热识别器，预热不会启用麦克风。右键查看 Whisper 菜单中的 GPU 或 CPU。支持 CUDA 12 且有 cuBLAS 12 的 NVIDIA 显卡优先，其他电脑使用 CPU。可设置环境变量 `SKYDIVE_ASR_DEVICE=cpu` 强制使用 CPU。离线包未附带 NVIDIA 驱动和 cuBLAS。
+
+点击麦克风，看到「正在听」后说话。蓝色字幕会随语音更新，再点麦克风结束并写入输入框。连续对话在停顿后校正，留 1.35 秒核对。临时字幕不会提交，低置信度内容需手动发送。录音最长 30 秒，Esc 取消。音频只在本机内存中处理，发送后的文字会交给当前配置的模型。右键取消勾选 Whisper 可切回 Windows 听写。授权和停止口令仍由独立的 Windows 识别器处理。
+
+### 从源码构建离线包
+
+在干净的 Windows x64 Python 3.13 虚拟环境中运行以下命令。构建阶段需要联网或已有缓存。构建脚本校验 Python 压缩包和模型文件的 SHA-256，并按锁定版本收集运行依赖。无需把模型或运行环境提交到 Git。
+
+```powershell
+python -m pip install --only-binary=:all: -r voice-requirements.txt
+python -I -B build-voice.py
+python -I -B pack-offline.py
+```
+
+普通 npm 轻量包不包含模型。需要内置 Whisper 时使用上述离线包。旧版已配置的本地 Python 环境仍可使用。
 
 ## 2.0 使用说明
 
@@ -25,7 +67,7 @@
 
 浮窗里的会话是**另一个会话**：它有自己的会话 id、自己的工具集（含 CUA 电脑操作），跑在独立的 session 目录 `~/.dsh/skydive-private/sessions` 下，和你正在聊的会话互不干扰。
 
-## 安装
+## 安装轻量版
 
 要求：Windows 10/11、DeepSeek Harness **0.3.0-rc.4 或更新**、Node ≥ 22。
 
@@ -65,7 +107,7 @@ dsh plugin --profile desktop add dsh-skydive-win
 语音识别可能受旁人或录音影响，不能验证身份。敏感操作建议关闭语音命令，手动确认。听写结束后仅在已开启语音命令时恢复监听。
 
 - 首次打开的那一屏会显示「GitHub 点个 star」和「直接开始」，点哪个都行，**不点也能直接用**，这页只出现一次；右键菜单 `关于 Skydive · 给个 star` 可以再打开。
-- 语音走系统自带的中文识别（Windows 语言里的“中文（简体，中国）”语音包），不联网、不上传音频；没有可用识别引擎时语音命令保持关闭，其余功能照常。
+- 快捷语音命令走系统自带的中文识别（Windows 语言里的“中文（简体，中国）”语音包），不联网、不上传音频；没有可用识别引擎时语音命令保持关闭，其余功能照常。
 
 ## 权限与隐私
 
@@ -105,4 +147,4 @@ powershell -File build.ps1      # 用系统自带 csc.exe 编译 panel.cs → Ha
 
 ## 许可
 
-仅授权个人学习、研究与自用；商业使用、再分发二进制需作者书面许可。详见 [LICENSE](LICENSE)。第三方组件遵循各自许可。
+插件代码采用 [MIT](LICENSE)，允许修改、再分发和商用。请保留版权与许可声明。模型与依赖遵循[各自许可](THIRD_PARTY.md)。

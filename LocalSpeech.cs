@@ -1,0 +1,209 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Windows.Controls;
+using System.Windows.Threading;
+
+partial class PanelApp {
+ static readonly string asrHome=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),@".dsh\skydive-private");
+ Process recognizer;
+ MenuItem localOption;
+ bool localActive,capturing,returned;
+ string pythonPath,device="";
+ bool forceCpu;
+ TextBlock partialText;
+ bool live;
+ StackPanel waveBars;
+ string liveLast="";
+ long liveAt;
+ int waveSeed;
+ readonly DispatcherTimer wave=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(120)};
+ static readonly System.Windows.Media.Brush WaveOn=(System.Windows.Media.Brush)new System.Windows.Media.BrushConverter().ConvertFromString("#C6462F");
+ static readonly System.Windows.Media.Brush WaveOff=(System.Windows.Media.Brush)new System.Windows.Media.BrushConverter().ConvertFromString("#6E7378");
+ void Partial(string text){
+  partialText.Text=text;
+  partialText.Visibility=text.Length==0?System.Windows.Visibility.Collapsed:System.Windows.Visibility.Visible;
+  Layout();
+ }
+ readonly DispatcherTimer voiceTimeout=new DispatcherTimer{Interval=TimeSpan.FromSeconds(55)};
+ bool Dictating(){return speech!=null||localActive;}
+
+ void SetupLocal(ContextMenu menu){
+  try{pythonPath=File.ReadAllText(Path.Combine(asrHome,"python.txt")).Trim();}catch(IOException){}catch(UnauthorizedAccessException){}
+  partialText=UI<TextBlock>("PartialText");
+  waveBars=UI<StackPanel>("Wave");
+  var bundled=Path.Combine(root,@"voice\runtime\python.exe");
+  if(File.Exists(bundled)&&File.Exists(Path.Combine(root,@"voice\small\model.bin")))pythonPath=bundled;
+  bool enabled=!String.IsNullOrWhiteSpace(pythonPath)&&Path.IsPathRooted(pythonPath)&&File.Exists(pythonPath)&&File.Exists(Path.Combine(root,"asr.py"));
+  localOption=new MenuItem{Header="Whisper 本地中文听写",IsCheckable=true,IsChecked=enabled,IsEnabled=enabled,
+    ToolTip=enabled?"取消勾选可切回 Windows 听写":"需要安装本地识别组件"};
+  menu.Items.Add(localOption);
+  localOption.Click+=(o,e)=>{EndConversation();StopDictation();CloseWorker();WarmLocal();};
+  voiceTimeout.Tick+=(o,e)=>LocalError("识别超时，请重试");
+ }
+ void CloseWorker(){
+  var p=recognizer;recognizer=null;device="";
+  if(p==null)return;
+  try{if(!p.HasExited)p.Kill();}catch(InvalidOperationException){}
+  finally{p.Dispose();}
+ }
+ void StopLocal(){
+  voiceTimeout.Stop();
+  if(!returned)CloseWorker();
+  live=false;wave.Stop();
+  localActive=false;listening=false;capturing=false;send.IsEnabled=true;Partial("");
+ }
+ // 实时模式：麦克风一直开着，AI 执行时也不停；只有关闭浮窗或再点一次才收手。
+ void StartLive(){
+  if(live)return;
+  live=true;localActive=true;listening=true;autoListening=false;returned=true;capturing=false;
+  send.IsEnabled=false;State("实时语音 · 正在听");
+  try{EnsureWorker();recognizer.StandardInput.WriteLine("stream");}
+  catch(Exception){live=false;localActive=false;listening=false;LocalError("Whisper 未启动 · 可右键切回系统听写");return;}
+  wave.Start();WaveTick();SyncVoice();Layout();
+ }
+ void StopLive(){
+  if(!live)return;
+  live=false;wave.Stop();
+  try{if(recognizer!=null)recognizer.StandardInput.WriteLine("finish");}catch(InvalidOperationException){}catch(IOException){}
+  localActive=false;listening=false;capturing=false;send.IsEnabled=true;Partial("");
+  State("实时语音已关闭");WaveTick();SyncVoice();Layout();
+ }
+ void ToggleLive(){
+  if(live){StopLive();return;}
+  if(!localOption.IsChecked){State("实时语音需要 Whisper 本地识别");return;}
+  if(token!=""||welcome.Visibility==System.Windows.Visibility.Visible||sid==""){State("请先处理当前提示");return;}
+  EndConversation();CancelRead();StopDictation();StartLive();
+ }
+ void WaveTick(){
+  var bars=waveBars.Children;
+  int[] shape={6,13,9};
+  for(int i=0;i<bars.Count;i++){
+   var b=bars[i] as Border;if(b==null)continue;
+   b.Height=live?shape[(i+waveSeed)%shape.Length]:6;
+   b.Background=live&&listening?WaveOn:WaveOff;
+  }
+  waveSeed++;
+ }
+ // 一句听清了：停止/打断走本地，执行中走 steer，空闲按普通指令发送。
+ void LiveFinal(string text,float score){
+  text=(text??"").Trim();Partial("");
+  long now=DateTime.UtcNow.Ticks/TimeSpan.TicksPerMillisecond;
+  bool duplicate=LiveRoute.IsDuplicate(text,liveLast,now-liveAt,6000);
+  if(!duplicate){liveLast=text;liveAt=now;}
+  string decision=LiveRoute.Decide(sid!="",busy,token!="",speaker!=null,text,score,duplicate);
+  if(decision=="ignore")return;
+  if(decision=="stop"){LiveStop();return;}
+  if(decision=="confirm"||decision=="steer"&&key!=""){
+   writingVoice=true;try{input.Text=text;input.CaretIndex=text.Length;}finally{writingVoice=false;}
+   State("已听写 · 核对后发送");return;
+  }
+  if(decision=="steer"){LiveRequest("steer",text);return;}
+  LiveRequest("send",text);
+ }
+ void LiveStop(){
+  CancelRead();CancelAuto();
+  if(!busy&&key==""&&speaker==null){State("已停止 · 继续听");return;}
+  if(key!="")return;      // 已经有一句在途，等它回来
+  LiveRequest("interrupt","");
+  State("已暂停 · 继续听");
+ }
+ void LiveRequest(string kind,string text){
+  if(key!=""||sid=="")return;
+  CancelRead();
+  action=kind;key=Guid.NewGuid().ToString();submitted=text;
+  send.IsEnabled=false;fresh.IsEnabled=false;
+  State(kind=="steer"?"正在插入补充指令…":"正在发送…");
+  try{output.WriteLine(json.Serialize(new{kind,sid,key,text}));}
+  catch(IOException){key="";send.IsEnabled=true;State("主程序已断开");}
+ }
+ void LocalError(string reason){
+  CloseWorker();
+  if(!localActive)return;
+  StopLocal();EndConversation();State(reason);
+ }
+ void WarmLocal(){
+  if(closing||!w.IsVisible||!localOption.IsChecked||recognizer!=null)return;
+  try{EnsureWorker();}catch(Exception){CloseWorker();}
+ }
+ void StartLocal(bool auto){
+  StopCmd();localActive=true;autoListening=auto;listening=true;
+  returned=false;capturing=false;send.IsEnabled=false;voiceTimeout.Start();
+  State("Whisper 正在准备 · 请稍候");
+  try{
+   EnsureWorker();
+   recognizer.StandardInput.WriteLine(auto?"auto":"manual");
+  }catch(Exception){LocalError("Whisper 未启动 · 可右键切回系统听写");}
+ }
+ void EnsureWorker(){
+   if(recognizer==null){
+    var start=new ProcessStartInfo(pythonPath,"-I -B -u -X utf8 asr.py"){
+     WorkingDirectory=root,UseShellExecute=false,CreateNoWindow=true,
+     RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true
+    };
+    if(forceCpu)start.EnvironmentVariables["SKYDIVE_ASR_DEVICE"]="cpu";
+    var p=new Process{StartInfo=start};recognizer=p;
+    p.OutputDataReceived+=(o,e)=>{
+     string line=e.Data;
+     w.Dispatcher.BeginInvoke(new Action(()=>{
+      if(closing||recognizer!=p)return;
+      if(line==null){
+       bool retry=!forceCpu&&device!="CPU";
+       if(retry)forceCpu=true;
+       LocalError(retry?"显卡识别未就绪 · 请重试 CPU 模式":"Whisper 未连接 · 可右键切回系统听写");
+       if(retry)WarmLocal();
+       return;
+      }
+      try{LocalMessage(json.DeserializeObject(line));}
+      catch(Exception){LocalError("识别结果无效 · 请重试");}
+     }));
+    };
+    p.Start();p.BeginOutputReadLine();p.BeginErrorReadLine();
+   }
+ }
+ void FinishLocal(){
+  if(!capturing){StopLocal();SyncVoice();State("已取消听写");return;}
+  try{capturing=false;recognizer.StandardInput.WriteLine("finish");State("Whisper 正在识别…");}
+  catch(Exception){LocalError("听写连接已断开");}
+ }
+ void LocalMessage(object m){
+  string kind=S(m,"kind");
+  if(kind=="ready"){
+   device=S(m,"device")=="cuda"?"GPU":"CPU";
+   localOption.Header="Whisper 本地中文听写 · "+device;
+   return;
+  }
+  if(kind=="state"){LiveState(m);return;}
+  if(!localActive||!w.IsVisible)return;
+  if(!live&&token!="")return;
+  if(kind=="partial"){Partial(S(m,"text"));return;}
+  if(kind=="listening"){
+   capturing=true;State(device+(autoListening?" · 正在听 · 停顿后发送":" · 正在听 · 再点结束"));return;
+  }
+  if(kind=="decoding"){capturing=false;State("Whisper 正在识别…");return;}
+  if(kind=="error"){LocalError("听写失败 · 请检查默认麦克风或切换系统听写");return;}
+  if(kind=="final"&&live){float s=0.9f;try{s=Convert.ToSingle(Get(m,"score"));}catch(Exception){}
+   LiveFinal(S(m,"text"),s);return;}
+  string text=S(m,"text").Trim();
+  returned=true;voiceTimeout.Stop();capturing=false;Partial("");
+  if(kind!="result"||text==""){StopLocal();EndConversation();State("没听清 · 请再试一次");return;}
+  if(!autoListening){
+   StopLocal();input.AppendText(text);input.CaretIndex=input.Text.Length;
+   SyncVoice();State("听写结束 · 核对后发送");return;
+  }
+  if(!continuous||!w.IsActive||input.Text!=""||text=="停止"||text=="停下"||text=="结束对话"){
+   EndConversation();return;
+  }
+  transcript=text;confidence=Convert.ToSingle(Get(m,"score"));
+  writingVoice=true;try{input.Text=text;input.CaretIndex=text.Length;}finally{writingVoice=false;}
+  State("核对文字 · Esc 取消发送");silence.Start();
+ }
+ void LiveState(object m){
+  bool on=true.Equals(Get(m,"listening"));
+  if(!live)return;
+  listening=on;
+  if(!on){live=false;wave.Stop();localActive=false;capturing=false;send.IsEnabled=true;
+   State("实时语音已关闭");WaveTick();SyncVoice();Layout();return;}
+  capturing=true;State(device+" · 正在听");
+ }
+}

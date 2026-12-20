@@ -31,6 +31,10 @@ jobs:
         shell: pwsh
         run: ./test/voice.ps1
 
+      - name: Live routing
+        shell: pwsh
+        run: ./test/live.ps1
+
       - name: Protocol tests
         shell: pwsh
         run: |
@@ -60,13 +64,13 @@ jobs:
           $json = npm pack --dry-run --json | ConvertFrom-Json
           $files = $json[0].files.path
           $required = @(
-            'index.js','client.js','config.mjs','desktop.mjs','observer.mjs','cordis.patch.yml',
+            'index.js','client.js','config.mjs','desktop.mjs','observer.mjs','asr.py','voice-requirements.txt','THIRD_PARTY.md','cordis.patch.yml',
             'integrity.json','HarnessPanel.exe','panel.xaml','whale-pointer.ico','whale-256.png',
             'README.md','LICENSE','docs/panel.png','docs/panel-busy.png',
             'docs/welcome.png','docs/panel-auth.png'
           )
           $missing = $required | Where-Object { $files -notcontains $_ }
           if ($missing) { throw "missing from tarball: $($missing -join ', ')" }
-          $forbidden = $files | Where-Object { $_ -match '^(panel\.cs|Conversation\.cs|VoicePolicy\.cs|build\.ps1|make-icon\.ps1|docs/README\.en\.md|docs/PUBLISH\.md)$' }
+          $forbidden = $files | Where-Object { $_ -match '^(panel\.cs|Conversation\.cs|LocalSpeech\.cs|VoicePolicy\.cs|LiveRoute\.cs|build\.ps1|make-icon\.ps1|docs/README\.en\.md|docs/PUBLISH\.md)$' }
           if ($forbidden) { throw "should not ship: $($forbidden -join ', ')" }
           Write-Host "packed $($files.Count) files, all required entries present"

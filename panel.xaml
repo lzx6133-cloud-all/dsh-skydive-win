@@ -48,22 +48,27 @@
   <Button Name="Accept" MinWidth="96" Width="Auto" Padding="12,0" Foreground="White" Background="#1F252B"/>
  </StackPanel>
 </StackPanel>
+<TextBlock Name="PartialText" MaxHeight="78" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" Foreground="#335182" FontSize="14" Margin="12,2,12,6" Visibility="Collapsed" AutomationProperties.Name="实时听写草稿"/>
 <Grid Name="Strip" MinHeight="32" Background="Transparent">
-<Grid.ColumnDefinitions><ColumnDefinition Width="0"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+<Grid.ColumnDefinitions><ColumnDefinition Width="0"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
 <Border Name="Grip" Background="Transparent" Grid.Column="1" Width="10" HorizontalAlignment="Left" Cursor="SizeAll"/>
 <Grid Grid.Column="1" Margin="9,0,1,0">
 <TextBlock Name="Hint" Text="输入电脑指令" Margin="3,0,0,0" VerticalAlignment="Center" Foreground="#53575A" IsHitTestVisible="False"/>
 <TextBox Name="Input" Padding="0,4" FontSize="13" VerticalContentAlignment="Center" MinHeight="32" MaxHeight="106" AcceptsReturn="True" ToolTip="Enter 发送 · Shift + Enter 换行" AutomationProperties.Name="输入指令"/>
 </Grid>
 <Button Width="30" Height="30" Name="Voice" Grid.Column="2" ToolTip="语音输入" AutomationProperties.Name="语音输入"><Grid><Path Name="MicIcon" StrokeThickness="1.2" Stretch="Uniform" Width="12" Height="15" Data="M5,4 A3.5,3.5 0 0 1 12,4 V10 A3.5,3.5 0 0 1 5,10 Z M1.5,9.5 A7,7 0 0 0 15.5,9.5 M8.5,16.5 V20"/></Grid></Button>
-<Button Name="Send" Grid.Column="3" HorizontalAlignment="Right" Background="#222426" Height="26" Width="26" Margin="1,0,2,0" Visibility="Collapsed" ToolTip="发送" AutomationProperties.Name="发送">
+<Button Width="30" Height="30" Name="Live" Grid.Column="3" ToolTip="实时语音 · 点一次开启，操作期间继续说话" AutomationProperties.Name="实时语音">
+<StackPanel Name="Wave" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+<Border Width="2" Height="7" CornerRadius="1" Background="#6E7378" Margin="0,0,1,0"/><Border Width="2" Height="13" CornerRadius="1" Background="#6E7378" Margin="0,0,1,0"/><Border Width="2" Height="9" CornerRadius="1" Background="#6E7378"/>
+</StackPanel></Button>
+<Button Name="Send" Grid.Column="4" HorizontalAlignment="Right" Background="#222426" Height="26" Width="26" Margin="1,0,2,0" Visibility="Collapsed" ToolTip="发送" AutomationProperties.Name="发送">
 <Grid><Path Name="Arrow" Stretch="Uniform" Width="13" Height="14" Stroke="White" StrokeThickness="2" Data="M1,8 L8,1 L15,8 M8,1 V16"/><Rectangle Name="Stop" Width="13" Height="13" RadiusX="2" RadiusY="2" Fill="White" Visibility="Collapsed"/></Grid></Button>
 </Grid></StackPanel>
 <Border Name="Welcome" Visibility="Collapsed" Margin="3,0" CornerRadius="16">
 <Border Background="#F720252B" CornerRadius="16" Padding="16,14" BorderBrush="#3FFFFFFF" BorderThickness="1">
 <Border.Effect><DropShadowEffect ShadowDepth="3" Opacity=".24" BlurRadius="12" Direction="270"/></Border.Effect>
 <StackPanel>
-<TextBlock Text="Skydive 2.0" Foreground="#FFFFFF" FontSize="15" FontWeight="SemiBold" FontFamily="Microsoft YaHei UI"/>
+<TextBlock Text="Skydive 2.1" Foreground="#FFFFFF" FontSize="15" FontWeight="SemiBold" FontFamily="Microsoft YaHei UI"/>
 <TextBlock Margin="0,7,0,0" FontSize="12" FontFamily="Microsoft YaHei UI" TextWrapping="Wrap" Foreground="#C6CFD7" Text="右键可开启连续对话和朗读，默认关闭。执行时点「接管」或按 Ctrl + Alt + F8 停止操作。"/>
 <StackPanel Orientation="Horizontal" Margin="0,13,0,0">
 <Button Name="Star" Style="{StaticResource Pill}" Background="#FF2F6FED" Content="★  GitHub 点个 star"/>

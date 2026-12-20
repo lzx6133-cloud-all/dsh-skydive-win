@@ -1,10 +1,10 @@
 {
   "name": "dsh-skydive-win",
-  "version": "2.0.0",
-  "description": "Windows 置顶电脑助手，跟随主窗口模型，独立会话和授权卡片，语音命令默认关闭。",
+  "version": "2.2.0",
+  "description": "Windows 电脑助手，支持实时语音操控（边操作边补指令、随时打断）、本地听写、GPU 加速和独立授权。离线完整版含 Whisper Small。",
   "type": "module",
   "icon": "./whale-256.png",
-  "license": "SEE LICENSE IN LICENSE",
+  "license": "MIT",
   "author": "txyiloveyou",
   "repository": {
     "type": "git",
@@ -39,6 +39,9 @@
     "config.mjs",
     "desktop.mjs",
     "observer.mjs",
+    "asr.py",
+    "voice-requirements.txt",
+    "THIRD_PARTY.md",
     "cordis.patch.yml",
     "integrity.json",
     "HarnessPanel.exe",

@@ -2,7 +2,7 @@
 
 Keeps DeepSeek Harness in an always-on-top Windows window: ask in a **separate session**, let it operate the current window, and answer its questions and approval requests right there. Your main conversation stays free.
 
-> Built on the DeepSeek Harness SDK protocol (`session/prompt`, `session/resume`, `approval/request`, `user-question/ask`). Inspired by [SkyDive](https://github.com/walidboulanouar/freefall). **Personal study, research and self-use only** — see [LICENSE](../LICENSE).
+> Built on the DeepSeek Harness SDK protocol (`session/prompt`, `session/resume`, `approval/request`, `user-question/ask`). Inspired by [SkyDive](https://github.com/walidboulanouar/freefall). Plugin code is [MIT licensed](../LICENSE). Model and dependency licenses are listed in [THIRD_PARTY.md](../THIRD_PARTY.md).
 
 - Platform: **Windows 10/11 (x64)**. The panel is WPF (ships with .NET Framework 4.8), no extra runtime.
 - Host: DeepSeek Harness **≥ 0.3.0-rc.4** (desktop profile).
@@ -13,7 +13,11 @@ A whale icon at the bottom of the sidebar. Click it for the panel; right-click f
 
 The panel runs **its own session**: own session id, own toolset (including CUA computer use), own session directory `~/.dsh/skydive-private/sessions`. It never touches the conversation you are in.
 
-## Install
+## Offline voice bundle
+
+The Windows x64 offline tarball includes Whisper Small and Python. Install it with `dsh plugin --profile desktop add (Resolve-Path .\dsh-skydive-win-2.1.0-offline.tgz).Path` in PowerShell. Speech recognition uses NVIDIA CUDA 12 with cuBLAS when available and falls back to CPU. Draft captions are revised before submission. Opening the panel warms the model without starting microphone capture.
+
+## Install the lightweight package
 
 ```sh
 dsh plugin --profile desktop add dsh-skydive-win

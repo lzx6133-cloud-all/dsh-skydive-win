@@ -24,7 +24,7 @@ partial class PanelApp {
   menu.Items.Add(conversation);menu.Items.Add(readAloud);
   conversation.Click+=(o,e)=>{
    if(!conversation.IsChecked){EndConversation();return;}
-   if(Pending()||token!=""||speech!=null||input.Text!=""||sid==""||welcome.Visibility==Visibility.Visible){
+   if(Pending()||token!=""||Dictating()||input.Text!=""||sid==""||welcome.Visibility==Visibility.Visible){
     conversation.IsChecked=false;State("请先结束当前操作并清空输入框");return;
    }
    CancelRead();continuous=true;w.Activate();input.Focus();
@@ -58,13 +58,14 @@ partial class PanelApp {
  }
  void EndConversation(){
   continuous=false;conversation.IsChecked=false;CancelAuto();CancelRead();
-  if(!closing){SyncVoice();if(!Pending()&&speech==null)State("就绪");}
+  if(!closing){SyncVoice();if(!Pending()&&!Dictating())State("就绪");}
  }
  void ListenNext(){
-  if(!continuous||closing||!w.IsVisible||Pending()||token!=""||speaker!=null||speech!=null)return;
+  if(!continuous||closing||!w.IsVisible||Pending()||token!=""||speaker!=null||Dictating())return;
   if(input.Text!=""){EndConversation();State("草稿已保留 · 请核对后发送");return;}
   if(!w.IsActive){State("连续对话已暂停 · 点击浮窗继续");return;}
   StopCmd();transcript="";confidence=1;
+  if(localOption.IsChecked){StartLocal(true);return;}
   try{
    var r=new SpeechRecognitionEngine(new CultureInfo("zh-CN"));
    speech=r;autoListening=true;
@@ -104,7 +105,7 @@ partial class PanelApp {
   if(old!=null){try{old.SpeakAsyncCancelAll();}catch(InvalidOperationException){}old.Dispose();}
  }
  bool Speak(string text){
-  if(!readAloud.IsChecked||!w.IsVisible||speech!=null||text.Length==0)return false;
+  if(!readAloud.IsChecked||!w.IsVisible||Dictating()||text.Length==0)return false;
   try{
    var reader=new SpeechSynthesizer();speaker=reader;
    reader.SelectVoiceByHints(VoiceGender.NotSet,VoiceAge.NotSet,0,new CultureInfo("zh-CN"));

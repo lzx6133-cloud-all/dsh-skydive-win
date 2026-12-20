@@ -79,6 +79,21 @@ export function apply(ctx){
        return
      }
      if(cmd.kind==='answer'){task.answer(cmd);return}
+     // 实时语音：执行中走 steer（下一步介入），空闲时当普通指令发送；打断不必等模型。
+      if(cmd.kind==='steer'){
+        if(cmd.sid!==task.sid)return
+        if(task.steer(cmd.text)){post({kind:'ack',key:cmd.key,error:''});return}
+        // 子进程里拿不到 Agent 句柄时，用“立刻接管”保证这句话一定生效：保留会话上下文继续。
+        if(task.busy&&task.instead(cmd.text)){post({kind:'ack',key:cmd.key,error:''});return}
+        if(task.busy){post({kind:'ack',key:cmd.key,error:'正在执行，补充指令未送达'});return}
+        cmd={...cmd,kind:'send'}
+      }
+      if(cmd.kind==='interrupt'){
+        if(cmd.sid!==task.sid)return
+        if(!task.interrupt()&&task.busy){task.stop(true);task.state('已接管 · 自动操作已停止')}
+        post({kind:'ack',key:cmd.key,error:''})
+        return
+      }
      if(!['send','stop','new'].includes(cmd.kind))return
      const error=requestModel?'正在读取当前模型':cmd.sid!==task.sid?'会话已变化，请重试':task.busy&&cmd.kind!=='stop'?'正在执行，请先停止':''
      if(!error&&cmd.kind==='send'){
