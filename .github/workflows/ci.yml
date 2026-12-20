@@ -1,0 +1,61 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Syntax check
+        shell: pwsh
+        run: |
+          $files = 'index.js','client.js','config.mjs','desktop.mjs'
+          foreach ($f in $files) {
+            node --check $f
+            if ($LASTEXITCODE -ne 0) { throw "syntax error in $f" }
+            Write-Host "ok $f"
+          }
+
+      - name: Protocol tests
+        shell: pwsh
+        run: |
+          node --test test/protocol.mjs
+          if ($LASTEXITCODE -ne 0) { throw "protocol tests failed" }
+
+      - name: Rebuild panel and verify integrity manifest
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File ./build.ps1
+          $manifest = Get-Content ./integrity.json -Raw | ConvertFrom-Json
+          $actual = (Get-FileHash -Algorithm SHA256 ./HarnessPanel.exe).Hash.ToLowerInvariant()
+          if ($manifest.'HarnessPanel.exe' -ne $actual) {
+            throw "integrity.json does not match the freshly built HarnessPanel.exe"
+          }
+          Write-Host "integrity ok: $actual"
+
+      - name: Package contents
+        shell: pwsh
+        run: |
+          $json = npm pack --dry-run --json | ConvertFrom-Json
+          $files = $json[0].files.path
+          $required = @(
+            'index.js','client.js','config.mjs','desktop.mjs','cordis.patch.yml',
+            'integrity.json','HarnessPanel.exe','panel.xaml','whale-pointer.ico','whale-256.png',
+            'README.md','LICENSE','docs/panel.png','docs/panel-busy.png'
+          )
+          $missing = $required | Where-Object { $files -notcontains $_ }
+          if ($missing) { throw "missing from tarball: $($missing -join ', ')" }
+          $forbidden = $files | Where-Object { $_ -match '^(panel\.cs|build\.ps1|make-icon\.ps1|docs/README\.en\.md|docs/PUBLISH\.md)$' }
+          if ($forbidden) { throw "should not ship: $($forbidden -join ', ')" }
+          Write-Host "packed $($files.Count) files, all required entries present"

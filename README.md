@@ -4,6 +4,8 @@
 
 > 本项目基于 DeepSeek Harness 的 SDK 协议（`session/prompt`、`session/resume`、`approval/request`、`user-question/ask`）实现，灵感来自 [SkyDive](https://github.com/walidboulanouar/freefall)。**仅授权个人学习、研究与自用**，详见 [LICENSE](LICENSE)。
 
+<img src="docs/panel.png" width="440" alt="浮窗回复状态"> <img src="docs/panel-busy.png" width="300" alt="浮窗执行中，右下角为停止按钮">
+
 - 平台：**Windows 10/11（x64）**。面板是 WPF（.NET Framework 4.8 自带），不需要额外运行时。
 - 宿主：DeepSeek Harness **≥ 0.3.0-rc.4**（desktop profile）。
 
@@ -39,7 +41,13 @@ dsh plugin --profile desktop add dsh-skydive-win
 - CUA 默认后台操作、不移动系统鼠标；要它真的动键鼠，走 `requireSystemInputApproval`（120 秒超时自动拒绝）。
 - 面板自己不做网络请求，也不落盘对话记录；会话 jsonl 在 `~/.dsh/skydive-private/sessions`。
 - 侧边栏入口的 RPC（`/skydive`）只接受 `owner` principal，网页端不会替你打开面板。
-- 排障日志：`~/.dsh/skydive-health.txt`（只有 `panel-open` / `panel-exited` / `sidebar-ready` / `unloaded` 几种状态）。
+- 排障日志：`~/.dsh/skydive-health.txt`（追加写、超过 8 KB 自动截断；记录 `panel-open` / `panel-exited` / `child-exit <code>` / `task-fail` / `integrity-reject` 等事件，出问题时把这几行贴出来即可）。
+
+## 发布包完整性
+
+发布包带一个 `integrity.json`，记录 `HarnessPanel.exe` 的 SHA256。插件启动面板前会核对：**不一致就拒绝启动**，并在健康日志里写下 `integrity-reject`，RPC 返回值里也带上原因，避免被替换过的可执行文件照常运行。从源码重新构建后，`build.ps1` 会用新的哈希重写 `integrity.json`。
+
+模型长时间无响应时，会话会主动收尾而不是永远停在“正在处理…”：默认 600 秒，可用环境变量 `SKYDIVE_PROMPT_TIMEOUT_MS` 调整。
 
 ## 从源码构建面板
 

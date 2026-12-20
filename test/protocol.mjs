@@ -1,0 +1,88 @@
+import {test} from 'node:test'
+import assert from 'node:assert/strict'
+import {DesktopTask,fold} from '../desktop.mjs'
+
+/** 假子进程：只记录写出去的 JSON-RPC 行，其余方法给空实现。 */
+function harness(){
+ const sent=[];const posted=[]
+ const child={stdin:{writable:true,write(chunk){sent.push(JSON.parse(String(chunk).trim()))},end(){}},exitCode:null,kill(){}}
+ const task=new DesktopTask(m=>posted.push(m),{provider:'demo',model:'demo-model'},()=>{})
+ task.child=child
+ return {task,sent,posted}
+}
+const reply=(sent,label)=>sent.find(x=>x.method===label)
+
+test('ids 单调递增，响应按 label 归属',()=>{
+ const {task,sent}=harness()
+ task.rpc('init','initialize',{cwd:'C:/x'})
+ assert.equal(sent.at(-1).id,1)
+ task.handleLine(JSON.stringify({jsonrpc:'2.0',id:1,result:{}}))
+ assert.equal(reply(sent,'session/prompt').id,2,'initialize 之后发 prompt')
+ task.handleLine(JSON.stringify({jsonrpc:'2.0',id:2,result:{}}))
+ assert.equal(reply(sent,'session/wait').id,3,'prompt 之后发 wait')
+ task.handleLine(JSON.stringify({jsonrpc:'2.0',id:3,result:{}}))
+ assert.equal(task.busy,false)
+ assert.equal(task.status,'就绪')
+})
+
+test('第二轮请求不会复用旧 id',()=>{
+ const {task,sent}=harness()
+ task.ready=true
+ task.send('第一句');task.handleLine(JSON.stringify({jsonrpc:'2.0',id:1,result:{}}))
+ task.handleLine(JSON.stringify({jsonrpc:'2.0',id:2,result:{}}))
+ task.handleLine(JSON.stringify({jsonrpc:'2.0',id:3,result:{}}))
+ task.send('第二句')
+ const prompts=sent.filter(x=>x.method==='session/prompt')
+ assert.equal(prompts.length,2)
+ assert.ok(prompts[1].id>prompts[0].id,'第二轮的 prompt 必须拿到更大的 id')
+ assert.notEqual(prompts[0].id,prompts[1].id)
+})
+
+test('resume 失败回退到新会话而不是卡住',()=>{
+ const {task,sent}=harness()
+ task.ready=true;task.resume=true;task.prompted=true
+ const oldSid=task.sid
+ task.rpc('resume','session/resume',{sessionId:oldSid})
+ task.handleLine(JSON.stringify({jsonrpc:'2.0',id:1,error:{code:'x',message:'unknown session'}}))
+ assert.notEqual(task.sid,oldSid,'应换一个会话 id')
+ assert.equal(task.resume,false)
+ assert.ok(reply(sent,'session/prompt'),'回退后要真的发 prompt')
+})
+
+test('未知 id 的响应被忽略，不会误判为初始化完成',()=>{
+ const {task}=harness()
+ task.ready=false
+ task.handleLine(JSON.stringify({jsonrpc:'2.0',id:99,result:{}}))
+ assert.equal(task.ready,false)
+})
+
+test('resume 成功后必须真的继续发 prompt',()=>{
+ const {task,sent}=harness()
+ task.ready=true;task.resume=true
+ task.rpc('resume','session/resume',{sessionId:task.sid})
+ task.handleLine(JSON.stringify({jsonrpc:'2.0',id:1,result:{}}))
+ assert.equal(task.resume,false)
+ assert.ok(reply(sent,'session/prompt'),'resume 成功后要接着发 prompt，否则第二轮永远不开始')
+})
+
+test('长回复折叠且保留尾段',()=>{
+ const {task,posted}=harness()
+ task.ready=true
+ const long='甲'.repeat(5000)
+ task.handleLine(JSON.stringify({jsonrpc:'2.0',method:'session.event',params:{event:{type:'assistant/message',data:{message:{content:[{type:'text',text:long}]}}}}}))
+ const state=posted.filter(m=>m.kind==='state').at(-1)
+ assert.ok(state.reply.length<5000)
+ assert.ok(state.reply.includes('已折叠'))
+ assert.ok(fold('短').length===1)
+})
+
+test('提示词看门狗会收尾而不是一直转圈',async()=>{
+ const {task,posted}=harness()
+ task.ready=true
+ task.send('会卡住的指令')
+ task.arm(30)
+ await new Promise(r=>setTimeout(r,120))
+ const state=posted.filter(m=>m.kind==='state').at(-1)
+ assert.equal(state.status,'执行中断')
+ assert.match(state.reply,/没有响应/)
+})
