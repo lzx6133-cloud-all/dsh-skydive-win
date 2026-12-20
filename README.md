@@ -19,11 +19,15 @@
 
 ## 安装
 
+要求：Windows 10/11、DeepSeek Harness **0.3.0-rc.4 或更新**、Node ≥ 22。
+
 ```sh
 dsh plugin --profile desktop add dsh-skydive-win
 ```
 
 装完重启 DeepSeek Harness，插件页里启用 **SkyDive Panel**，侧边栏底部就会出现图标。
+
+> pnpm 12 自带发布时效策略（`minimumReleaseAge`）：刚发布几分钟的版本会被暂时压住，上面这条命令可能装到略旧的版本。要锁定版本就写全号，例如 `dsh plugin --profile desktop add dsh-skydive-win@1.4.5`。
 
 > 面板依赖主程序的 CLI：`%LOCALAPPDATA%\Programs\DeepSeek Harness\resources\app\dsh\...`。装到非默认位置时 `config.mjs` 里的 `cli` 路径需要跟着改。
 
