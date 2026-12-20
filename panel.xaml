@@ -1,0 +1,50 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Skydive · DeepSeek Harness" Width="272" SizeToContent="Height" Topmost="True" WindowStyle="None" ResizeMode="NoResize" AllowsTransparency="True" Background="Transparent" FontFamily="Segoe UI, Microsoft YaHei UI" Foreground="#252729" FontSize="13" UseLayoutRounding="True">
+<Window.Resources>
+<Style TargetType="Button">
+<Setter Property="Background" Value="Transparent"/><Setter Property="Foreground" Value="#DEDEDE"/><Setter Property="Width" Value="32"/><Setter Property="Height" Value="32"/><Setter Property="Cursor" Value="Hand"/>
+<Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+<Border CornerRadius="16" Background="{TemplateBinding Background}"><Grid><Ellipse Name="Hover" Fill="Transparent"/><ContentPresenter Margin="{TemplateBinding Padding}" HorizontalAlignment="Center" VerticalAlignment="Center"/></Grid></Border>
+<ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Hover" Property="Fill" Value="#23AAAAAA"/></Trigger><Trigger Property="IsPressed" Value="True"><Setter TargetName="Hover" Property="Fill" Value="#40777777"/></Trigger><Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".42"/></Trigger></ControlTemplate.Triggers>
+</ControlTemplate></Setter.Value></Setter></Style>
+<Style TargetType="Path"><Setter Property="Stroke" Value="#34373A"/><Setter Property="StrokeThickness" Value="1.65"/><Setter Property="StrokeStartLineCap" Value="Round"/><Setter Property="StrokeEndLineCap" Value="Round"/><Setter Property="StrokeLineJoin" Value="Round"/><Setter Property="VerticalAlignment" Value="Center"/><Setter Property="HorizontalAlignment" Value="Center"/></Style>
+<Style TargetType="TextBox"><Setter Property="Foreground" Value="#252729"/><Setter Property="Background" Value="Transparent"/><Setter Property="CaretBrush" Value="#222222"/><Setter Property="BorderThickness" Value="0"/><Setter Property="TextWrapping" Value="Wrap"/><Setter Property="VerticalScrollBarVisibility" Value="Auto"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/></Style>
+</Window.Resources>
+<Grid><Grid Margin="14" Name="Surface">
+<Border Background="#F2EDF6FA" BorderBrush="#B0FFFFFF" BorderThickness="1" CornerRadius="18"><Border.Effect><DropShadowEffect ShadowDepth="3" Opacity=".21" BlurRadius="11" Direction="270"/></Border.Effect></Border>
+<StackPanel Margin="3,2">
+<Grid Name="Bar" Background="Transparent" Cursor="SizeAll" Visibility="Collapsed">
+<TextBlock Name="Status" Margin="12,7,10,4" HorizontalAlignment="Left" VerticalAlignment="Center" Foreground="#555B61" FontSize="12" TextTrimming="CharacterEllipsis"/>
+</Grid>
+<StackPanel Name="Body">
+<TextBox Name="Reply" FontFamily="Microsoft YaHei UI" Visibility="Collapsed" Margin="10,11,10,8" MaxHeight="158" IsReadOnly="True" />
+</StackPanel>
+<StackPanel Name="Ask" Visibility="Collapsed" Margin="12,6,12,10">
+ <ScrollViewer VerticalScrollBarVisibility="Auto" MaxHeight="295">
+  <StackPanel>
+   <TextBlock Name="Question" FontSize="15" FontWeight="SemiBold" FontFamily="Microsoft YaHei UI" TextWrapping="Wrap" Foreground="#181B20"/>
+   <TextBlock Name="Detail" Margin="0,7,0,8" FontSize="12" TextWrapping="Wrap" Foreground="#525961" FontFamily="Microsoft YaHei UI"/>
+   <StackPanel Name="Options"/>
+   <Border Name="FreeBox" Background="#AFFfffff" CornerRadius="8" Padding="6" Margin="0,6,0,2">
+    <TextBox Name="Free" MaxHeight="80" MinHeight="22" AutomationProperties.Name="补充回答" ToolTip="输入回答或选择上面的选项"/>
+   </Border>
+  </StackPanel>
+ </ScrollViewer>
+ <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,10,0,0">
+  <Button Name="Decline" MinWidth="74" Width="Auto" Padding="12,0" Foreground="#252729" Background="#DCE4EB" Margin="0,0,8,0"/>
+  <Button Name="Accept" MinWidth="96" Width="Auto" Padding="12,0" Foreground="White" Background="#1F252B"/>
+ </StackPanel>
+</StackPanel>
+<Grid Name="Strip" MinHeight="32" Background="Transparent">
+<Grid.ColumnDefinitions><ColumnDefinition Width="0"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+<Border Name="Grip" Background="Transparent" Grid.Column="1" Width="10" HorizontalAlignment="Left" Cursor="SizeAll"/>
+<Grid Grid.Column="1" Margin="9,0,1,0">
+<TextBlock Name="Hint" Text="Control computer" Margin="3,0,0,0" VerticalAlignment="Center" Foreground="#53575A" IsHitTestVisible="False"/>
+<TextBox Name="Input" Padding="0,4" FontSize="13" VerticalContentAlignment="Center" MinHeight="32" MaxHeight="106" AcceptsReturn="True" ToolTip="Enter 发送 · Shift + Enter 换行" AutomationProperties.Name="输入指令"/>
+</Grid>
+<Button Width="30" Height="30" Name="Voice" Grid.Column="2" ToolTip="语音输入" AutomationProperties.Name="语音输入"><Grid><Path Name="MicIcon" StrokeThickness="1.2" Stretch="Uniform" Width="12" Height="15" Data="M5,4 A3.5,3.5 0 0 1 12,4 V10 A3.5,3.5 0 0 1 5,10 Z M1.5,9.5 A7,7 0 0 0 15.5,9.5 M8.5,16.5 V20"/></Grid></Button>
+<Button Name="Send" Grid.Column="3" HorizontalAlignment="Right" Background="#222426" Height="26" Width="26" Margin="1,0,2,0" Visibility="Collapsed" ToolTip="发送" AutomationProperties.Name="发送">
+<Grid><Path Name="Arrow" Stretch="Uniform" Width="13" Height="14" Stroke="White" StrokeThickness="2" Data="M1,8 L8,1 L15,8 M8,1 V16"/><Rectangle Name="Stop" Width="13" Height="13" RadiusX="2" RadiusY="2" Fill="White" Visibility="Collapsed"/></Grid></Button>
+</Grid></StackPanel></Grid></Grid></Window>
+
+
+

@@ -1,0 +1,12 @@
+<Canvas xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Width="256" Height="256">
+ <Rectangle Canvas.Left="8" Canvas.Top="8" Width="240" Height="240" RadiusX="58" RadiusY="58" Stroke="#D6E5FF" StrokeThickness="2">
+  <Rectangle.Fill><LinearGradientBrush StartPoint="0.35,0" EndPoint="0.55,1"><GradientStop Color="#FFFFFF" Offset="0"/><GradientStop Color="#E8F1FF" Offset="1"/></LinearGradientBrush></Rectangle.Fill>
+ </Rectangle>
+ <Path Data="M40,120 C43,81 75,55 115,62 C125,63 141,52 149,59 C137,68 141,73 148,79 C161,89 170,101 180,103 L183,95 C166,84 161,62 171,47 Q173,43 176,49 C181,67 192,57 199,76 C213,65 218,75 232,61 C235,58 237,61 236,68 C233,92 218,103 201,104 C199,138 179,169 153,184 C106,212 33,188 40,120 Z">
+  <Path.Fill><LinearGradientBrush StartPoint="0.25,0" EndPoint="0.7,1"><GradientStop Color="#499BFF" Offset="0"/><GradientStop Color="#2464FF" Offset="0.55"/><GradientStop Color="#3442DA" Offset="1"/></LinearGradientBrush></Path.Fill>
+ </Path>
+ <Path Fill="#FAFCFF" Data="M54,111 C71,103 104,115 125,139 Q143,165 158,173 Q141,183 121,169 C107,160 93,148 99,165 Q107,177 91,171 Q58,155 54,111 Z"/>
+ <Path Fill="#FFFFFF" Data="M135,111 C140,102 155,108 163,123 C166,130 149,130 147,120 C146,112 134,117 135,111 Z"/>
+ <Ellipse Canvas.Left="134" Canvas.Top="117" Width="6" Height="6" Fill="#FFFFFF"/>
+ <Path Fill="#131D39" Stroke="#FFFFFF" StrokeThickness="8" StrokeLineJoin="Round" Data="M143,139 L222,169 Q227,171 222,174 L197,183 L221,207 Q224,210 221,213 L212,222 Q209,225 206,222 L182,198 L172,222 Q170,227 168,222 Z"/>
+</Canvas>
