@@ -58,7 +58,7 @@
 <Border.Effect><DropShadowEffect ShadowDepth="3" Opacity=".24" BlurRadius="12" Direction="270"/></Border.Effect>
 <StackPanel>
 <TextBlock Text="Skydive 装好了" Foreground="#FFFFFF" FontSize="15" FontWeight="SemiBold" FontFamily="Microsoft YaHei UI"/>
-<TextBlock Margin="0,7,0,0" FontSize="12" FontFamily="Microsoft YaHei UI" TextWrapping="Wrap" Foreground="#C6CFD7" Text="Ctrl + Alt + 空格 唤起。我能操作这台电脑，每一步都会先问你；你说「允许」我就继续。"/>
+<TextBlock Margin="0,7,0,0" FontSize="12" FontFamily="Microsoft YaHei UI" TextWrapping="Wrap" Foreground="#C6CFD7" Text="按 Ctrl + Alt + 空格唤起。语音命令默认关闭，可在浮窗右键菜单开启。"/>
 <StackPanel Orientation="Horizontal" Margin="0,13,0,0">
 <Button Name="Star" Style="{StaticResource Pill}" Background="#FF2F6FED" Content="★  GitHub 点个 star"/>
 <Button Name="Start" Style="{StaticResource Pill}" Margin="8,0,0,0" Content="直接开始"/>
@@ -68,5 +68,3 @@
 </Border>
 </Border>
 </Grid></Grid></Window>
-
-

@@ -27,6 +27,10 @@ jobs:
             Write-Host "ok $f"
           }
 
+      - name: Voice policy
+        shell: pwsh
+        run: ./test/voice.ps1
+
       - name: Protocol tests
         shell: pwsh
         run: |

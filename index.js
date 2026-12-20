@@ -5,14 +5,15 @@ import {createHash} from 'node:crypto'
 import {writeFileSync,readFileSync,appendFileSync,statSync,unlinkSync} from 'node:fs'
 import {join} from 'node:path'
 import {homedir} from 'node:os'
+import {defaultSelection} from './config.mjs'
 import {DesktopTask} from './desktop.mjs'
 const dir=fileURLToPath(new URL('.',import.meta.url))
 /** 发布包自带 integrity.json；面板 exe 被替换或截断时拒绝启动，而不是照跑。 */
 export function verifyPanel(base=dir){
  const exe=join(base,'HarnessPanel.exe')
  let want
- try{want=JSON.parse(readFileSync(join(base,'integrity.json'),'utf8').replace(/^\uFEFF/,''))?.['HarnessPanel.exe']}catch{return {ok:true,skipped:true}}
- if(!want)return {ok:true,skipped:true}
+ try{want=JSON.parse(readFileSync(join(base,'integrity.json'),'utf8').replace(/^\uFEFF/,''))?.['HarnessPanel.exe']}catch{return {ok:false,error:'缺少有效的面板校验清单'}}
+ if(typeof want!=='string'||!/^([a-f0-9]{64})$/.test(want))return {ok:false,error:'缺少面板摘要'}
  try{
   const got=createHash('sha256').update(readFileSync(exe)).digest('hex')
   if(got===want)return {ok:true}
@@ -22,6 +23,22 @@ export function verifyPanel(base=dir){
 export const inject=['connection','webServer']
 export function apply(ctx){
  let panel,task,visible=false,model,closed=false,lastError=''
+ let owner,seen=0,waiter,requestModel
+ function settle(model,error){
+   const req=requestModel
+   if(!req)return
+   clearTimeout(req.timer);requestModel=null
+   req.done(model,error)
+ }
+ function release(){
+   waiter?.({active:false});owner=undefined
+   settle(null,'主窗口已断开，请重新打开浮窗')
+ }
+ function lookup(ticket,done){
+   const timer=setTimeout(()=>settle(null,'读取模型超时，请确认主窗口已连接后重试'),8000)
+   requestModel={ticket,done,timer}
+   waiter?.({active:true,ticket})
+ }
  const home=join(homedir(),'.dsh')
  // 追加写 + 8KB 上限：以前每次覆盖，出问题时只能看到最后一行，没法回溯。
  const log=s=>{
@@ -43,13 +60,12 @@ export function apply(ctx){
  }
  function open(){
   const check=verifyPanel()
-  if(check.skipped)log('integrity-skipped')
   if(!check.ok){lastError=check.error;log('integrity-reject');return}
   lastError=''
   const p=spawn(join(dir,'HarnessPanel.exe'),['--plugin'],{cwd:dir,windowsHide:true,stdio:['pipe','pipe','ignore']})
   panel=p;visible=true;log('panel-open')
   p.stdin.on('error',()=>{})
-  function cleanup(){if(panel===p){panel=null;task?.close();task=null;visible=false;log('panel-exited')}}
+  function cleanup(){if(panel===p){panel=null;release();task?.close();task=null;visible=false;log('panel-exited')}}
   p.on('error',cleanup);p.on('exit',cleanup)
   reset('就绪')
    createInterface({input:p.stdout}).on('line',line=>{
@@ -58,11 +74,22 @@ export function apply(ctx){
      if(cmd.kind==='visibility'){visible=cmd.visible===true;return}
      if(cmd.kind==='answer'){task.answer(cmd);return}
      if(!['send','stop','new'].includes(cmd.kind))return
-     const error=cmd.sid!==task.sid?'会话已变化，请重试':task.busy&&cmd.kind!=='stop'?'正在执行，请先停止':''
+     const error=requestModel?'正在读取当前模型':cmd.sid!==task.sid?'会话已变化，请重试':task.busy&&cmd.kind!=='stop'?'正在执行，请先停止':''
+     if(!error&&cmd.kind==='send'){
+       const active=task
+       lookup(cmd.key,(choice,problem)=>{
+         if(panel!==p||closed||task!==active)return
+         post({kind:'ack',key:cmd.key,error:problem||''})
+         if(problem)return
+         model=choice??undefined
+         active.send(cmd.text,model)
+       })
+       return
+     }
      post({kind:'ack',key:cmd.key,error})
      if(error)return
-      if(cmd.kind==='send'){if(model)task.choice=model;task.send(cmd.text)}
-      else if(cmd.kind==='stop'){task.stop();task.state('已停止 · 上下文已保留')}
+
+      if(cmd.kind==='stop'){task.stop();task.state('已停止 · 上下文已保留')}
       else reset('就绪')
    })
  }
@@ -74,11 +101,39 @@ export function apply(ctx){
  },800)
   const handler=async(method,p,signal,peer)=>{
     if(peer.principal.kind!=='owner'||method!=='panel')return {ok:false,error:{code:'skydive/denied',message:'Owner required',details:{}}}
-    // 只有真正要发指令时才更新模型，避免多窗口轮询互相覆盖。
-    if(p?.op==='send'&&p?.model?.model&&p.model.provider)model=p.model
-    if(['show','hide','exit'].includes(p?.op))control(p.op)
-    return {ok:true,value:{panel:status(),error:lastError}}
+    const ok=value=>({ok:true,value})
+    if(!p?.client)return ok({active:false})
+    if(p.op==='show'||(panel&&p.op==='status'&&(!owner||Date.now()-seen>12000))){
+      if(owner!==p.client)release()
+      owner=p.client
+    }
+    const active=!!panel&&owner===p.client
+    if(owner===p.client)seen=Date.now()
+    if(p.op==='wait'){
+      if(!active)return ok({active:false})
+      if(requestModel)return ok({active:true,ticket:requestModel.ticket})
+      waiter?.({active:false})
+      return new Promise(resolve=>{
+        const cancel=()=>finish({active:false})
+        const timeout=setTimeout(()=>finish({active:true}),4500)
+        function finish(value){
+          clearTimeout(timeout);signal.removeEventListener('abort',cancel)
+          if(waiter===finish)waiter=null
+          resolve(ok(value))
+        }
+        waiter=finish
+        if(signal.aborted)cancel();else signal.addEventListener('abort',cancel,{once:true})
+      })
+    }
+    if(p.op==='selection'&&active&&requestModel&&requestModel.ticket===p.ticket){
+      let choice=p.model
+      if(choice===null)try{choice=defaultSelection()}catch{}
+      const invalid=p.unavailable||!choice?.model||!choice.provider
+      settle(choice,invalid?'当前模型还未就绪，请稍后重试':'')
+    }
+    if(['show','hide','exit'].includes(p.op))control(p.op)
+    return ok({panel:status(),error:lastError,active:!!panel&&owner===p.client})
   }
   ctx.effect(()=>ctx.connection.rpc.handle('/skydive',handler),'skydive rpc')
- ctx.effect(()=>()=>{closed=true;clearInterval(timer);task?.close();panel?.stdin.end();log('unloaded')},'skydive panel')
+ ctx.effect(()=>()=>{closed=true;release();clearInterval(timer);task?.close();panel?.stdin.end();log('unloaded')},'skydive panel')
 }

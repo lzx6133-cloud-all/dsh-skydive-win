@@ -20,7 +20,7 @@ const task=new DesktopTask(m=>{
   setTimeout(()=>task.send('刚才让你记的数字是多少？只回数字。'),300)
   return
  }
- if(turn1&&!turn2&&/\d/.test(m.reply)){
+ if(turn1&&!turn2&&m.reply.trim()==='417'){
   turn2=true
   console.log('turn2',JSON.stringify(m.reply.slice(0,60)),'sid',task.sid)
   task.close()

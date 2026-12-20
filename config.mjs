@@ -14,7 +14,7 @@ function loadYaml(){
   for(const base of [cli,join(profile,'package.json')])try{return createRequire(base)('js-yaml')}catch{}
   throw Error('缺少 YAML 解析器 js-yaml，请重新安装 DeepSeek Harness。')
 }
-export function prepare(choice){
+function readProfile(){
   if(!existsSync(cli))throw Error('找不到 DSH 命令行（'+cli+'），请确认主程序安装位置。')
   const yaml=loadYaml()
  const raw=readFileSync(join(profile,'cordis.patch.yml'),'utf8')
@@ -22,6 +22,15 @@ export function prepare(choice){
    const block=raw.split(/(?=^- id: )/m).find(x=>x.startsWith('- id: '+id+'\n')||x.startsWith('- id: '+id+'\r\n'))
    return block?yaml.load(block.split(/^# >>>/m)[0])[0]:null
  }
+ return {section,yaml}
+}
+export function defaultSelection(){
+ const {section}=readProfile()
+ const {provider,model,reasoningEffort}=section('agent-default-model')?.config||{}
+ return {provider,model,reasoningEffort}
+}
+export function prepare(choice){
+ const {section,yaml}=readProfile()
  const defaultModel=section('agent-default-model')?.config
  const source=choice?.provider&&choice.model?choice:defaultModel
  if(!source?.provider||!source?.model)throw Error('没有可用的模型配置：请先在主程序里选好模型（agent-default-model 或自定义 provider）。')

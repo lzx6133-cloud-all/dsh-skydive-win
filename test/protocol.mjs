@@ -86,3 +86,59 @@ test('提示词看门狗会收尾而不是一直转圈',async()=>{
  assert.equal(state.status,'执行中断')
  assert.match(state.reply,/没有响应/)
 })
+
+import {verifyPanel} from '../index.js'
+import {mkdtempSync,rmSync,writeFileSync} from 'node:fs'
+import {join} from 'node:path'
+import {tmpdir} from 'node:os'
+
+test('missing, broken and mismatched manifests cannot start a panel',()=>{
+ const dir=mkdtempSync(join(tmpdir(),'skydive-'))
+ try{
+  writeFileSync(join(dir,'HarnessPanel.exe'),'invalid')
+  assert.equal(verifyPanel(dir).ok,false)
+  for(const value of ['{','{}',JSON.stringify({'HarnessPanel.exe':'0'.repeat(64)})]){
+   writeFileSync(join(dir,'integrity.json'),value)
+   assert.equal(verifyPanel(dir).ok,false)
+  }
+ }finally{rmSync(dir,{recursive:true,force:true})}
+})
+
+test('new model, provider or reasoning effort restarts SDK with same session',()=>{
+ for(const change of [{model:'other'},{provider:'other'},{reasoningEffort:'high'}]){
+  const {task,sent}=harness(),sid=task.sid
+  task.ready=true
+  task.choice.cwd='original'
+  task.send('one',{...task.choice})
+  assert.equal(sent[0].method,'session/prompt')
+  task.handleLine(JSON.stringify({id:1,result:{}}))
+  task.handleLine(JSON.stringify({id:2,result:{}}))
+  let started=false
+  task.start=()=>{started=true}
+  task.send('two',{...task.choice,...change,cwd:'other'})
+  assert.ok(started&&task.resume)
+  assert.equal(task.sid,sid)
+  assert.equal(task.choice.cwd,'original')
+  assert.equal(sent.at(-1).method,'shutdown')
+ }
+})
+
+test('stale approval cannot grant access to another request',()=>{
+ const {task,sent,posted}=harness()
+ task.receive({id:1,method:'approval/request',params:{toolName:'example'}})
+ const token=posted.at(-1).token
+ task.answer({token,allow:false})
+ task.receive({id:2,method:'approval/request',params:{toolName:'second'}})
+ task.answer({token,allow:true})
+ assert.equal(sent.length,1)
+ assert.equal(sent[0].result.outcome,'rejected')
+ task.answer({token:posted.at(-1).token,allow:true})
+ assert.equal(sent.at(-1).result.outcome,'allowed-once')
+ task.close()
+})
+
+test('fold counts only omitted text and never duplicates the tail',()=>{
+ const result=fold('X'.repeat(4000)+'Z')
+ assert.ok(result.length<=4000&&result.endsWith('Z'))
+ assert.equal(result.match(/X/g).length+1+Number(result.match(/\d+/)[0]),4001)
+})

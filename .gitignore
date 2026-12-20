@@ -11,3 +11,7 @@ build/
 *.user
 *.log
 test/*.log
+
+# scratch probes
+.probe*.ps1
+

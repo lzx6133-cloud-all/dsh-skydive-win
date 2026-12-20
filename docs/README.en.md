@@ -55,4 +55,4 @@ Only `%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe` and the WPF assembl
 - Windows only; models must be configured as an `llm-pi-ai` custom provider with an `apiKeyEnv`-style credential.
 - The child session always uses the `desktop` profile's sandbox and approval settings.
 - Panel ↔ plugin communication is line-delimited JSON over stdio; a panel crash only loses the window.
-- No voice, no multi-window collaboration, no drag-and-drop into the panel yet.
+- Voice commands start disabled. Enable them from the panel menu. Voice approval requires the foreground panel and the exact phrase 确认授权.

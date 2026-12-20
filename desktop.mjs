@@ -58,10 +58,10 @@ export class DesktopTask{
  }
  fail(message){
   const keep=this.prompted
-  this.log('task-fail '+(message||'').slice(0,200))
+  this.log('task-fail')
   this.clearWatch()
   this.close()
-  if(keep)this.resume=true;else this.sid='session-'+randomUUID()
+  if(keep){this.resume=true;this.prompted=true}else this.sid='session-'+randomUUID()
   this.reply=String(message).slice(0,400);this.state('执行中断')
  }
  start(){
@@ -98,7 +98,7 @@ export class DesktopTask{
    }
    if(label==='init'){
     clearTimeout(this.timeout);this.ready=true;this.stderr=''
-    if(this.resume)this.rpc('resume','session/resume',{sessionId:this.sid})
+    if(this.resume){this.arm();this.rpc('resume','session/resume',{sessionId:this.sid})}
     else this.prompt()
     return
    }
@@ -111,7 +111,13 @@ export class DesktopTask{
    }
   }catch{this.fail('电脑操作协议解析失败')}
  }
- send(text){
+ send(text,model=this.choice){
+  if(model){
+   const changed=['provider','model','reasoningEffort'].some(k=>model[k]!==this.choice?.[k])
+   if(this.child&&changed)this.stop()
+   // Existing conversations keep their working directory when the main tab changes.
+   this.choice={...model,cwd:this.prompted?this.choice?.cwd:model.cwd}
+  }
   this.busy=true;this.reply='';this.text=text
   this.state(this.ready?'正在处理…':'正在连接电脑操作服务…')
   try{if(!this.child)this.start();else this.prompt()}catch(e){this.fail(e.message)}
@@ -123,7 +129,7 @@ export class DesktopTask{
   this.rpc('prompt','session/prompt',{sessionId:this.sid,contentBlocks:[{type:'text',text:policy+'\n用户指令：'+this.text}]})
  }
  receive({id,method,params:p}){
-  this.arm()
+  if(this.busy)this.arm()
   if(method==='user-question.cancelled'){
    this.questions=this.questions.filter(x=>x.requestId!==p.requestId)
    this.post({kind:'dismiss'});this.ask();return
@@ -186,6 +192,7 @@ export class DesktopTask{
 /** 面板一屏放不下长回复：保留开头，明确标注截掉了多少字，避免看起来像完整答案。 */
 export function fold(text,max=MAX_REPLY){
  if(text.length<=max)return text
- const head=text.slice(0,max-80),tail=text.slice(max-80)
- return head+'…（已折叠 '+(text.length-max+80)+' 字，尾段如下）\n…'+tail.slice(-160)
+ const keep=Math.max(0,max-48),end=Math.min(160,Math.floor(keep/3))
+ const head=text.slice(0,keep-end),tail=text.slice(text.length-end)
+ return (head+'…（已折叠 '+(text.length-keep)+' 字，尾段如下）\n…'+tail).slice(0,max)
 }
