@@ -50,14 +50,19 @@ jobs:
         run: |
           $pkg = Get-Content package.json -Raw | ConvertFrom-Json
           $spec = "$($pkg.name)@$($pkg.version)"
+          # npm view exits non-zero for a version that does not exist yet, which
+          # would fail this step on every fresh release. Probe, then reset the
+          # exit code so the step only fails on real errors.
           $found = $null
-          try { $found = (npm view $spec version 2>$null) } catch { $found = $null }
-          if ($found -and "$found".Trim() -eq $pkg.version) {
+          npm view $spec version 2>$null | ForEach-Object { $found = $_ }
+          $global:LASTEXITCODE = 0
+          if ("$found".Trim() -eq $pkg.version) {
             "skip=1" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8
             "$spec 已在 npm 上，跳过发布" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
           } else {
             "skip=0" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8
           }
+          exit 0
 
       - name: Publish (trusted publishing first, npm token fallback)
         if: steps.exists.outputs.skip != '1'
