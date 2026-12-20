@@ -29,8 +29,12 @@ jobs:
         shell: pwsh
         run: |
           $pkg = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $refType = '${{ github.ref_type }}'
           $tag = "${{ github.ref_name }}".TrimStart('v')
-          if ($pkg -ne $tag) { throw "tag v$tag does not match package.json version $pkg" }
+          if ($refType -eq 'tag' -and $pkg -ne $tag) {
+            throw "tag v$tag does not match package.json version $pkg"
+          }
+          if ($refType -ne 'tag') { "手动触发（$refType=$tag），只校验 package.json 版本 $pkg" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append }
           "publishing $pkg" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
 
       - name: Syntax check
