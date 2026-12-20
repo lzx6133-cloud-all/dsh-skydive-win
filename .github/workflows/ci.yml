@@ -44,6 +44,12 @@ jobs:
           }
           Write-Host "integrity ok: $actual"
 
+      - name: Integrity gate is actually armed
+        shell: pwsh
+        run: |
+          node -e "import('./index.js').then(m=>{const r=m.verifyPanel();if(!r.ok||r.skipped){throw new Error('integrity gate not armed: '+JSON.stringify(r))}console.log('gate armed')})"
+          if ($LASTEXITCODE -ne 0) { throw "verifyPanel did not enforce the manifest" }
+
       - name: Package contents
         shell: pwsh
         run: |
@@ -52,7 +58,8 @@ jobs:
           $required = @(
             'index.js','client.js','config.mjs','desktop.mjs','cordis.patch.yml',
             'integrity.json','HarnessPanel.exe','panel.xaml','whale-pointer.ico','whale-256.png',
-            'README.md','LICENSE','docs/panel.png','docs/panel-busy.png'
+            'README.md','LICENSE','docs/panel.png','docs/panel-busy.png',
+            'docs/welcome.png','docs/panel-auth.png'
           )
           $missing = $required | Where-Object { $files -notcontains $_ }
           if ($missing) { throw "missing from tarball: $($missing -join ', ')" }

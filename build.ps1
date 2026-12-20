@@ -17,5 +17,6 @@ for ($i = 0; $i -lt 10 -and -not $hash; $i++) {
   } catch { $hash = $null; $lastErr = $_.Exception.Message }
 }
 if (-not $hash) { throw "hash failed: $lastErr" }
-@{ "HarnessPanel.exe" = $hash } | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $dir "integrity.json")
+$json = @{ "HarnessPanel.exe" = $hash } | ConvertTo-Json
+[System.IO.File]::WriteAllText((Join-Path $dir "integrity.json"), $json, (New-Object System.Text.UTF8Encoding($false)))
 "built HarnessPanel.exe sha256=$hash"

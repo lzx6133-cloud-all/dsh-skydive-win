@@ -11,7 +11,7 @@ const dir=fileURLToPath(new URL('.',import.meta.url))
 export function verifyPanel(base=dir){
  const exe=join(base,'HarnessPanel.exe')
  let want
- try{want=JSON.parse(readFileSync(join(base,'integrity.json'),'utf8'))?.['HarnessPanel.exe']}catch{return {ok:true,skipped:true}}
+ try{want=JSON.parse(readFileSync(join(base,'integrity.json'),'utf8').replace(/^\uFEFF/,''))?.['HarnessPanel.exe']}catch{return {ok:true,skipped:true}}
  if(!want)return {ok:true,skipped:true}
  try{
   const got=createHash('sha256').update(readFileSync(exe)).digest('hex')
