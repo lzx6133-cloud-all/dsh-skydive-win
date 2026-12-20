@@ -1,7 +1,7 @@
 {
   "name": "dsh-skydive-win",
-  "version": "1.3.1",
-  "description": "Windows 桌面浮窗：常驻小窗里的独立 DSH 会话，可提问、可授权它操作当前窗口，不占用主对话。",
+  "version": "1.4.0",
+  "description": "Windows 桌面浮窗：常驻小窗里的独立 DSH 会话 + 常开语音命令（说「允许」就授权），可操作当前窗口，不占用主对话。",
   "type": "module",
   "icon": "./whale-256.png",
   "license": "SEE LICENSE IN LICENSE",
@@ -47,6 +47,8 @@
     "README.md",
     "docs/panel.png",
     "docs/panel-busy.png",
+    "docs/welcome.png",
+    "docs/panel-auth.png",
     "LICENSE"
   ],
   "dsh": {
