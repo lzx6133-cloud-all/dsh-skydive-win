@@ -27,15 +27,16 @@
 
 **已知限制**：DeepSeek Harness 的 SDK 协议只有整轮 `session/prompt` 语义（`session/wait` 收尾），没有「步骤边界注入」的公开方法。所以现在的插话是接管式（几百毫秒内生效、保留上下文、不重复执行），不是严格的「下一步插入」。
 
-## 2.1 离线中文听写
+## 2.1 中文听写（首次启用自动下载语音包）
 
-下载 Windows x64 离线完整版 `dsh-skydive-win-2.2.0-offline.tgz`，在下载目录打开 PowerShell。已安装 DSH CLI 的用户可运行
+轻量包不带模型。插件第一次启用时会检查 `voice/runtime/python.exe`，缺失就自动从 [2.3.0 的 Release](https://github.com/lzx6133-cloud-all/dsh-skydive-win/releases/tag/v2.3.0) 拉 `voice-pack-2.3.0.tgz`（518 MB，解包 723 MB），校验 SHA-256 后用系统自带 `tar` 解开，整个过程只写日志、不打断对话。
 
-```powershell
-dsh plugin --profile desktop add (Resolve-Path .\dsh-skydive-win-2.2.0-offline.tgz).Path
-```
+- 进度和结果在 `~/.dsh/skydive-health.txt` 里搜索 `voice-pack` 行；下载完成前语音按钮会提示识别器不可用
+- 想跳过自动下载：新建空文件 `~/.dsh/skydive-private/no-voice-pack`
+- 网络受限时也可以手动装：下载同一个 tgz，把里面的 `voice/` 解到插件目录即可；旧的离线整包 `dsh-skydive-win-2.2.0-offline.tgz` 也仍然可用
+- 停止口令不依赖语音包，下载期间照样能说「等等」「算了」打断
 
-安装后重启 DeepSeek Harness 并启用插件。离线包自带 Python、语音依赖与 Whisper Small，无需预先下载模型或安装 Python。请为安装和解压预留约 2 GB 空间。离线仅指语音转写，使用电脑助手仍需配置 DSH 模型。
+语音包自带 Python、语音依赖与 Whisper Small，无需预装 Python。请为下载和解压预留约 2 GB 空间。离线仅指语音转写，使用电脑助手仍需配置 DSH 模型。
 
 点击鲸鱼打开浮窗会在后台预热识别器，预热不会启用麦克风。右键查看 Whisper 菜单中的 GPU 或 CPU。支持 CUDA 12 且有 cuBLAS 12 的 NVIDIA 显卡优先，其他电脑使用 CPU。可设置环境变量 `SKYDIVE_ASR_DEVICE=cpu` 强制使用 CPU。离线包未附带 NVIDIA 驱动和 cuBLAS。
 
