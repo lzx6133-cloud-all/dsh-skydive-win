@@ -17,14 +17,14 @@ partial class PanelApp {
  string transcript="";
  float confidence=1;
 
- bool Pending(){return busy||(key!=""&&action=="send");}
+ bool Pending(){return busy||(key!=""&&(action=="send"||action=="steer"||action=="guide"));}
  void SetupConversation(ContextMenu menu){
   conversation=new MenuItem{Header="连续对话 · 停顿后自动发送",IsCheckable=true,ToolTip="仅在浮窗前台听写，离开暂停。编辑文字或按 Esc 结束。"};
   readAloud=new MenuItem{Header="朗读回复 · 最多 240 字",IsCheckable=true};
   menu.Items.Add(conversation);menu.Items.Add(readAloud);
   conversation.Click+=(o,e)=>{
    if(!conversation.IsChecked){EndConversation();return;}
-   if(Pending()||token!=""||Dictating()||input.Text!=""||sid==""||welcome.Visibility==Visibility.Visible){
+   if(WantsStream||Pending()||token!=""||Dictating()||input.Text!=""||sid==""||welcome.Visibility==Visibility.Visible){
     conversation.IsChecked=false;State("请先结束当前操作并清空输入框");return;
    }
    CancelRead();continuous=true;w.Activate();input.Focus();
@@ -42,12 +42,20 @@ partial class PanelApp {
   };
  }
  void TakeOver(){
+  if(Guiding&&action=="guide"&&key!=""){
+   try{output.WriteLine(json.Serialize(new{kind="cancel-guide",sid,key}));}catch(IOException){}
+   EndGuideRequest("已取消");return;
+  }
+  if(live)ResetUtterance();
+  StopTask();
+ }
+ void StopTask(){
   bool running=Pending()||token!="";
   EndConversation();
   if(!running)return;
   if(!canTake){if(key=="")Request("stop");return;}
   try{
-   output.WriteLine(json.Serialize(new{kind="takeover",sid}));
+   output.WriteLine(json.Serialize(new{kind="takeover",sid,key}));
    State("正在接管…");
   }catch(IOException){State("连接中断 · 请检查操作状态");}
  }

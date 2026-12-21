@@ -33,12 +33,14 @@ partial class PanelApp {
   partialText=UI<TextBlock>("PartialText");
   waveBars=UI<StackPanel>("Wave");
   var bundled=Path.Combine(root,@"voice\runtime\python.exe");
-  if(File.Exists(bundled)&&File.Exists(Path.Combine(root,@"voice\small\model.bin")))pythonPath=bundled;
+  bool sense=File.Exists(Path.Combine(root,@"voice\sensevoice\model.int8.onnx"))
+          &&File.Exists(Path.Combine(root,@"voice\sensevoice\tokens.txt"));
+  if(File.Exists(bundled)&&(sense||File.Exists(Path.Combine(root,@"voice\small\model.bin"))))pythonPath=bundled;
   bool enabled=!String.IsNullOrWhiteSpace(pythonPath)&&Path.IsPathRooted(pythonPath)&&File.Exists(pythonPath)&&File.Exists(Path.Combine(root,"asr.py"));
   localOption=new MenuItem{Header="本地中文听写（SenseVoice）",IsCheckable=true,IsChecked=enabled,IsEnabled=enabled,
     ToolTip=enabled?"取消勾选可切回 Windows 听写":"需要安装本地识别组件"};
   menu.Items.Add(localOption);
-  localOption.Click+=(o,e)=>{EndConversation();StopDictation();CloseWorker();WarmLocal();};
+  localOption.Click+=(o,e)=>{if(WantsStream){localOption.IsChecked=true;State("请先关闭实时语音");return;}EndConversation();StopDictation();CloseWorker();WarmLocal();};
   voiceTimeout.Tick+=(o,e)=>LocalError("识别超时，请重试");
  }
  void CloseWorker(){
@@ -49,33 +51,37 @@ partial class PanelApp {
  }
  void StopLocal(){
   voiceTimeout.Stop();
-  if(!returned)CloseWorker();
-  live=false;wave.Stop();
+  if(live||!returned)CloseWorker();
+  live=false;boundary="";wave.Stop();
   localActive=false;listening=false;capturing=false;send.IsEnabled=true;Partial("");
  }
- // 实时模式：麦克风一直开着，AI 执行时也不停；只有关闭浮窗或再点一次才收手。
+ // 实时模式：麦克风一直开着，AI 执行时也不停；关闭浮窗、再次点击或手动接管时结束。
  void StartLive(){
-  if(live)return;
-  live=true;localActive=true;listening=true;autoListening=false;returned=true;capturing=false;
+  if(Guiding){State("退出只读引导后可开启实时操控");return;}
+  if(live||closing)return;
+  reconnect.Stop();boundary="";
+  liveLast="";live=true;localActive=true;listening=true;autoListening=false;returned=true;capturing=false;
   send.IsEnabled=false;State("实时语音 · 正在听");
   try{EnsureWorker();recognizer.StandardInput.WriteLine("stream");}
-  catch(Exception){live=false;localActive=false;listening=false;LocalError("本地识别未启动 · 可右键切回系统听写");return;}
-  wave.Start();WaveTick();SyncVoice();Layout();
+  catch(Exception){LocalError("本地识别未启动 · 可右键切回系统听写");return;}
+  streamWatch.Restart();wave.Start();WaveTick();SyncVoice();Layout();
  }
  void StopLive(){
-  if(!live)return;
-  live=false;wave.Stop();
-  try{if(recognizer!=null)recognizer.StandardInput.WriteLine("finish");}catch(InvalidOperationException){}catch(IOException){}
-  localActive=false;listening=false;capturing=false;send.IsEnabled=true;Partial("");
+  liveWanted=false;oneQuestion=false;retrySeconds=1;reconnect.Stop();
+  if(!live){WaveTick();SyncVoice();State("实时语音已关闭");return;}
+  // Retire this stream before another one can start. Queued callbacks
+  // from a retired process are discarded by the recognizer identity check.
+  StopLocal();
   State("实时语音已关闭");WaveTick();SyncVoice();Layout();
  }
  void ToggleLive(){
-  if(live){StopLive();return;}
+  if(live||WantsStream){StopLive();return;}
   if(!localOption.IsChecked){State("实时语音需要本地识别");return;}
   if(token!=""||welcome.Visibility==System.Windows.Visibility.Visible||sid==""){State("请先处理当前提示");return;}
-  EndConversation();CancelRead();StopDictation();StartLive();
+  EndConversation();CancelRead();StopDictation();liveWanted=true;StartLive();
  }
  void WaveTick(){
+  UI<Button>("Live").ToolTip=WantsStream?"关闭实时语音 · 接管任务不会关麦":"开启实时语音";
   var bars=waveBars.Children;
   int[] shape={6,13,9};
   for(int i=0;i<bars.Count;i++){
@@ -88,13 +94,21 @@ partial class PanelApp {
  // 一句听清了：停止/打断走本地，执行中走 steer，空闲按普通指令发送。
  void LiveFinal(string text,float score){
   text=(text??"").Trim();Partial("");
+  if(boundary!="")return;
+  if(token!=""&&live){
+   if(Spoken(text)=="关闭实时语音"||Spoken(text)=="关闭语音"){StopLive();return;}
+   if(Spoken(text)=="取消"&&!secure){SpokenAnswer(text,score);return;}
+   if(LiveRoute.IsStop(text)){TakeOver();return;}
+   if(!secure)SpokenAnswer(text,score);
+   return;
+  }
+  if(live&&Spoken(text)=="关闭实时语音"){StopLive();return;}
   long now=DateTime.UtcNow.Ticks/TimeSpan.TicksPerMillisecond;
   bool duplicate=LiveRoute.IsDuplicate(text,liveLast,now-liveAt,6000);
-  if(!duplicate){liveLast=text;liveAt=now;}
   string decision=LiveRoute.Decide(sid!="",busy,token!="",speaker!=null,text,score,duplicate);
   if(decision=="ignore")return;
-  if(decision=="stop"){LiveStop();return;}
-  if(decision=="confirm"||decision=="steer"&&key!=""){
+  if(decision=="stop"){liveLast="";LiveStop();return;}
+  if(decision=="confirm"||key!=""){
    writingVoice=true;try{input.Text=text;input.CaretIndex=text.Length;}finally{writingVoice=false;}
    State("已听写 · 核对后发送");return;
   }
@@ -103,24 +117,27 @@ partial class PanelApp {
  }
  void LiveStop(){
   CancelRead();CancelAuto();
-  if(!busy&&key==""&&speaker==null){State("已停止 · 继续听");return;}
-  if(key!="")return;      // 已经有一句在途，等它回来
+  // A send may still be waiting for model selection. Takeover cancels
+  // that lookup without replacing the original acknowledgement key.
+  if(key!=""||token!=""){StopTask();return;}
+  if(!busy){State("已停止 · 继续听");return;}
   LiveRequest("interrupt","");
   State("已暂停 · 继续听");
  }
  void LiveRequest(string kind,string text){
-  if(key!=""||sid=="")return;
+  if(Guiding||key!=""||sid=="")return;
   CancelRead();
+  if(kind=="send"||kind=="steer"){liveLast=text;liveAt=DateTime.UtcNow.Ticks/TimeSpan.TicksPerMillisecond;}
   action=kind;key=Guid.NewGuid().ToString();submitted=text;
   send.IsEnabled=false;fresh.IsEnabled=false;
   State(kind=="steer"?"正在插入补充指令…":"正在发送…");
-  try{output.WriteLine(json.Serialize(new{kind,sid,key,text}));}
+  try{output.WriteLine(json.Serialize(new{kind,sid,key,text,app=appName,note,fast=Fast}));}
   catch(IOException){key="";send.IsEnabled=true;State("主程序已断开");}
  }
  void LocalError(string reason){
   CloseWorker();
   if(!localActive)return;
-  StopLocal();EndConversation();State(reason);
+  StopLocal();EndConversation();State(reason);RetryStream();
  }
  void WarmLocal(){
   if(closing||!w.IsVisible||!localOption.IsChecked||recognizer!=null)return;
@@ -151,7 +168,7 @@ partial class PanelApp {
        bool retry=!forceCpu&&device!="CPU";
        if(retry)forceCpu=true;
         LocalError(retry?"显卡识别未就绪 · 请重试 CPU 模式":"本地识别未连接 · 可右键切回系统听写");
-       if(retry)WarmLocal();
+       if(retry&&!WantsStream)WarmLocal();
        return;
       }
       try{LocalMessage(json.DeserializeObject(line));}
@@ -163,7 +180,7 @@ partial class PanelApp {
  }
  void FinishLocal(){
   if(!capturing){StopLocal();SyncVoice();State("已取消听写");return;}
-  try{capturing=false;recognizer.StandardInput.WriteLine("finish");State("Whisper 正在识别…");}
+  try{capturing=false;recognizer.StandardInput.WriteLine("finish");State("本地正在识别…");}
   catch(Exception){LocalError("听写连接已断开");}
  }
  void LocalMessage(object m){
@@ -173,16 +190,22 @@ partial class PanelApp {
     localOption.Header="本地中文听写（SenseVoice）· "+device;
    return;
   }
+  if(kind=="alive"){if(live)streamWatch.Restart();return;}
   if(kind=="state"){LiveState(m);return;}
   if(!localActive||!w.IsVisible)return;
   if(!live&&token!="")return;
-  if(kind=="partial"){Partial(S(m,"text"));return;}
+  if(kind=="flushed"){if(boundary==S(m,"ticket")){boundary="";UpdateHint();}return;}
+  if(boundary!=""&&(kind=="partial"||kind=="final"))return;
+  if(kind=="partial"){
+   if(token=="")Partial(S(m,"text"));else if(!secure)ReplyHint("正在听 · "+S(m,"text"));
+   return;
+  }
   if(kind=="listening"){
    capturing=true;State(device+(autoListening?" · 正在听 · 停顿后发送":" · 正在听 · 再点结束"));return;
   }
   if(kind=="decoding"){capturing=false;State("正在识别…");return;}
   if(kind=="error"){LocalError("听写失败 · 请检查默认麦克风或切换系统听写");return;}
-  if(kind=="final"&&live){float s=0.9f;try{s=Convert.ToSingle(Get(m,"score"));}catch(Exception){}
+  if(kind=="final"&&live){float s=0;try{s=Convert.ToSingle(Get(m,"score"));}catch(Exception){}
    LiveFinal(S(m,"text"),s);return;}
   string text=S(m,"text").Trim();
   returned=true;voiceTimeout.Stop();capturing=false;Partial("");
@@ -202,8 +225,7 @@ partial class PanelApp {
   bool on=true.Equals(Get(m,"listening"));
   if(!live)return;
   listening=on;
-  if(!on){live=false;wave.Stop();localActive=false;capturing=false;send.IsEnabled=true;
-   State("实时语音已关闭");WaveTick();SyncVoice();Layout();return;}
-  capturing=true;State(device+" · 正在听");
+  if(!on){LocalError("语音流已中断");return;}
+  streamWatch.Restart();retrySeconds=1;capturing=true;State(device+" · 正在听");UpdateHint();
  }
 }

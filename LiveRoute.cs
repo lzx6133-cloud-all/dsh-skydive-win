@@ -1,4 +1,18 @@
 using System;
+
+// Windows event timestamps wrap every ~49 days. Count distinct presses only.
+sealed class EscapePair {
+ bool down,armed;
+ uint first;
+ public bool Observe(bool pressed,bool injected,uint time){
+  if(injected)return false;
+  if(!pressed){down=false;return false;}
+  if(down)return false;
+  down=true;
+  if(armed&&unchecked(time-first)<=1000){armed=false;return true;}
+  first=time;armed=true;return false;
+ }
+}
 /// <summary>实时语音的纯判定逻辑：不碰界面、不碰进程，方便 test/live.ps1 直接编译验证。</summary>
 static class LiveRoute{
  public const float Auto=0.75f,Min=0.62f;
@@ -17,7 +31,7 @@ static class LiveRoute{
   return t.StartsWith("停止")||t.StartsWith("暂停")||t.StartsWith("停下")||t.StartsWith("别动");
  }
  public static bool IsDuplicate(string text,string last,long sinceMs,long windowMs){
-  return !String.IsNullOrEmpty(text)&&text==Clean(last)&&sinceMs>=0&&sinceMs<windowMs;
+  return !String.IsNullOrEmpty(text)&&Clean(text)==Clean(last)&&sinceMs>=0&&sinceMs<windowMs;
  }
  /// <summary>返回 stop / steer / send / confirm / ignore。</summary>
  public static string Decide(bool connected,bool busy,bool asking,bool speaking,string text,float score,bool duplicate){

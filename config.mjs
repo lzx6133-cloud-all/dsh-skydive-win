@@ -47,10 +47,27 @@ export function prepare(choice){
   {id:'sandbox-policy',config:{mode:'workspace-write'}},{id:'approval',config:{policy:'ask'}},
   {id:'session-title-llm',disabled:true})
  if(enabled)patches.push({insert:[{id:'skydive-observer',name:new URL('./observer.mjs',import.meta.url).href},
+   ...(cua?.config?.blockAnimations!==true&&existsSync(join(cli,'../../../dsh-cua-animations/native/bin/win32-x64/dsh-cua-animator.exe'))?
+    [{id:'skydive-preview',name:'@deepseek-ai/dsh-cua-animations',config:{timeoutMs:1200}}]:[]),
    {id:'cua-provider-registry',name:'@deepseek-ai/dsh-computer-use'},
    {id:'cua-windows',name:'@deepseek-ai/dsh-cua-windows',config:{blockSystemInput:cua?.config?.blockSystemInput!==false,requireSystemInputApproval:true,approvalTimeoutMs:120000}}]})
  mkdirSync(work,{recursive:true})
  const patch=join(work,'panel.yml')
  writeFileSync(patch,yaml.dump(patches,{noRefs:true,lineWidth:-1}))
  return {patch,model,provider,reasoningEffort}
+}
+
+export function quickChoice(choice,text,enabled,models){
+ if(!enabled||!choice?.provider||!choice.model||!isSimple(text))return choice
+ if(!models)try{models=readProfile().section('llm-pi-ai')?.config?.providers?.[choice.provider]?.models}catch{return choice}
+ if(!Array.isArray(models))return choice
+ const fast=models.find(m=>typeof m.id==='string'&&/(?:^|[-_.])(flash|turbo|mini|lite)(?:$|[-_.])/i.test(m.id))
+ if(!fast)return choice
+ const next={...choice,model:fast.id}
+ if(fast.id!==choice.model)delete next.reasoningEffort
+ else if(['max','xhigh','high','medium'].includes(next.reasoningEffort))next.reasoningEffort='low'
+ return next
+}
+export function isSimple(text){
+ return /^(?:打开|启动|切换到|点击|单击|滚动|向上滚动|向下滚动|放大|缩小|最小化|最大化)[\p{L}\p{N} ._-]{0,18}$/u.test(String(text).trim())&&!/并|然后|再|发送|提交|购买|支付|确认|删除|安装|转账|授权|同意|允许|密码|保存|覆盖|发布|付款|下单/.test(text)
 }

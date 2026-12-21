@@ -16,6 +16,20 @@ public static class LiveTests {
     if(LiveRoute.IsStop(open))throw new Exception("normal sentence treated as stop");
     if(LiveRoute.IsStop(stop1+open))throw new Exception("long sentence treated as stop");
     if(LiveRoute.IsStop(""))throw new Exception("empty treated as stop");
+    var pair=new EscapePair();
+    if(pair.Observe(true,false,1)||pair.Observe(true,false,30))throw new Exception("held Esc");
+    pair.Observe(false,false,50);
+    if(pair.Observe(true,true,80))throw new Exception("injected Esc");
+    if(!pair.Observe(true,false,1001))throw new Exception("double Esc boundary");
+    pair.Observe(false,false,1010);
+    if(pair.Observe(true,false,1200))throw new Exception("triple Esc");
+    pair.Observe(false,false,1250);
+    if(pair.Observe(true,false,2201))throw new Exception("late Esc");
+    pair=new EscapePair();
+    pair.Observe(true,false,uint.MaxValue-100);
+    pair.Observe(false,false,uint.MaxValue-50);
+    if(!pair.Observe(true,false,200))throw new Exception("tick wrap");
+    if(!LiveRoute.IsDuplicate(open+"!",open+".",10,6000))throw new Exception("punctuation");
     // 6 秒内同一句只执行一次
     if(!LiveRoute.IsDuplicate("x","x",100,6000))throw new Exception("dup missed");
     if(LiveRoute.IsDuplicate("x","x",6000,6000))throw new Exception("dup window too wide");
@@ -42,4 +56,4 @@ public static class LiveTests {
 }
 "@)
 [LiveTests]::Run()
-'Live routing 42 checks OK'
+'Live routing and double Esc OK'

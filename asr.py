@@ -18,7 +18,7 @@ import re
 import sys
 import threading
 from pathlib import Path
-from queue import Queue
+from queue import Queue, Empty
 
 os.environ['HF_HUB_OFFLINE'] = '1'
 os.environ.pop('SD_ENABLE_ASIO', None)
@@ -189,10 +189,17 @@ class SileroVad:
         cfg.silero_vad.min_speech_duration = 0.20
         cfg.sample_rate = RATE
         self.vad = sherpa_onnx.VoiceActivityDetector(cfg, buffer_size_in_seconds=30)
+        from collections import deque
+        self.history = deque(maxlen=1024)
+        self.offset = self.previous_end = 0
         self.pending = []
         self.carry = None
 
     def reset(self):
+        self.vad.reset()
+        self.history.clear()
+        self.offset = self.previous_end = 0
+        self.carry = None
         self.pending = []
 
     def feed(self, block):
@@ -202,15 +209,28 @@ class SileroVad:
         offset = 0
         while offset + 512 <= len(data):
             window = data[offset:offset + 512]
+            self.history.append((self.offset, window.copy()))
+            self.offset += len(window)
             self.vad.accept_waveform(window)
             offset += 512
             if self.vad.is_speech_detected():
+                if not self.pending:
+                    begin = max(self.previous_end, self.offset - RATE // 2)
+                    self.pending.extend(buf for pos, buf in self.history if begin <= pos < self.offset - len(window))
                 self.pending.append(window)
             while not self.vad.empty():
-                segment = self.vad.pop()
+                # sherpa-onnx pop() discards the segment and returns None.
+                segment = self.vad.front
                 samples = np.array(segment.samples, dtype='float32')
+                # Recover quiet leading syllables clipped by Silero on subsequent commands.
+                start = int(segment.start)
+                begin = max(self.previous_end, start - RATE // 4)
+                prefix = [buf[max(0, begin-pos):start-pos] for pos, buf in self.history
+                          if pos < start and pos + len(buf) > begin]
+                self.previous_end = start + samples.size
+                self.vad.pop()
                 if samples.size >= RATE // 5:
-                    done = samples
+                    done = np.concatenate(prefix + [samples]) if prefix else samples
                 self.pending = []
         self.carry = data[offset:].copy() if offset < len(data) else None
         return done
@@ -450,30 +470,50 @@ class Reader:
     def next(self):
         try:
             return self.queue.get(timeout=.2)
-        except Exception:
+        except Empty:
+            if not self.thread.is_alive() and not self.stop.is_set():
+                raise RuntimeError('audio reader stopped')
             return None
 
 
-def stream_mode(backend, stop, flush):
+def stream_mode(backend, stop, flush, tickets=None):
     import sounddevice as sd
     vad, kind = make_vad(backend)
     part = Preview(backend.decode)
-    emit('state', listening=True, vad=kind, backend=backend.kind)
     with sd.InputStream(channels=1, samplerate=RATE, dtype='float32', latency='high') as stream:
         reader = Reader(stream, stop)
+        emit('state', listening=True, vad=kind, backend=backend.kind)
         last = 0.0
         clock = 0.0
+        heartbeat = 2000.0
         while not stop.is_set():
             if flush.is_set():
                 flush.clear()
+                ticket = None
+                if tickets is not None:
+                    while True:
+                        try:
+                            ticket = tickets.get_nowait()
+                        except Empty:
+                            break
                 vad.reset()
                 part.close()
+                while True:
+                    try:
+                        reader.queue.get_nowait()
+                    except Empty:
+                        break
+                if ticket:
+                    emit('flushed', ticket=ticket)
                 part = Preview(backend.decode)
                 continue
             block = reader.next()
             if block is None:
                 continue
             clock += len(block) * 1000 / RATE
+            if clock >= heartbeat:
+                emit('alive')
+                heartbeat = clock + 2000
             audio = vad.feed(block)
             if audio is None:
                 current = vad.progress()
@@ -518,29 +558,35 @@ def capture(stream, auto, stop):
 
 
 def worker():
+    # Load native numeric libraries before PortAudio and blocking stdin on Windows.
+    import numpy
     import sounddevice as sd
     commands = Queue()
     stop = threading.Event()
     flush = threading.Event()
+    tickets = Queue()
 
     def reader():
         for line in sys.stdin:
             line = line.strip().lstrip('\ufeff')
             if line == 'finish':
                 stop.set()
-            elif line == 'flush':
+            elif line == 'flush' or line.startswith('flush:'):
+                if ':' in line:
+                    tickets.put(line.split(':', 1)[1])
                 flush.set()
             elif line in ('manual', 'auto', 'stream'):
                 commands.put(line)
         os._exit(0)
 
     backend, notes = load_backend()
+    threading.Thread(target=reader, daemon=True).start()
     emit('ready', device=backend.device, backend=backend.kind, notes=' | '.join(notes))
     while True:
         mode = commands.get()
         try:
             if mode == 'stream':
-                stream_mode(backend, stop, flush)
+                stream_mode(backend, stop, flush, tickets)
             else:
                 with sd.InputStream(channels=1, samplerate=RATE, dtype='float32', latency='high') as stream:
                     audio, limit = capture(stream, mode == 'auto', stop)
