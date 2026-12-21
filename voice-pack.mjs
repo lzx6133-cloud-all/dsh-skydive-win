@@ -10,13 +10,13 @@ import { dirname, join } from 'node:path'
 
 // 打包后由 scripts/pack-voice.mjs 写入；改包时同步改这两行。
 export const VOICE_PACK = {
-  url: 'https://github.com/lzx6133-cloud-all/dsh-skydive-win/releases/download/v2.3.0/voice-pack-2.3.0.tgz',
-  sha256: 'efa9115deb8559529901eeab6538455bda23b0181697d5499d20c7aebdeaee41',
-  bytes: 543129254,
-  label: '2.3.0',
+  url: 'https://github.com/lzx6133-cloud-all/dsh-skydive-win/releases/download/v2.4.0/voice-pack-2.4.0.tgz',
+  sha256: '7795bec37618616864e24f7781d4197eb038ab22f2784dbb4849e09f080b2ddc',
+  bytes: 194686332,
+  label: '2.4.0',
 }
 
-const MIN_FREE_BYTES = 2.2 * 1024 * 1024 * 1024
+const MIN_FREE_BYTES = 1.2 * 1024 * 1024 * 1024
 
 function logLine(log, text) {
   try {

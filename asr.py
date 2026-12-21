@@ -1,210 +1,449 @@
-"""Local-only voice worker for the WPF panel. No recordings are saved."""
-import re
+"""Local-only voice worker for the WPF panel. No recordings are saved.
+
+Backends, in order of preference:
+  sensevoice  sherpa-onnx + SenseVoice int8 (accurate, non-autoregressive, ~0.3 s/utterance)
+  whisper     faster-whisper (fallback for old installs)
+
+VAD, in order of preference:
+  silero_vad.onnx via sherpa-onnx (robust endpointing)
+  energy gate on 20 ms frames (no extra dependency)
+
+Protocol to the panel is unchanged: ready / listening / state / partial /
+decoding / result / final / empty / error, one JSON object per line.
+"""
+import ctypes
 import json
 import os
-from pathlib import Path
+import re
 import sys
 import threading
-import ctypes
-from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from queue import Queue
 
-os.environ['HF_HUB_OFFLINE']='1'
-bundle=Path(__file__).resolve().parent/'voice'
-if not (bundle/'runtime'/'python.exe').is_file():
-    sys.path.insert(0,str(Path.home()/'.dsh'/'skydive-private'/'asr-deps'))
-os.environ.pop('SD_ENABLE_ASIO',None)
+os.environ['HF_HUB_OFFLINE'] = '1'
+os.environ.pop('SD_ENABLE_ASIO', None)
 
-def cuda_available():
-    if os.environ.get('SKYDIVE_ASR_DEVICE')=='cpu':
-        return False
-    candidates=[Path(p)/'bin' for k,p in os.environ.items() if k.startswith('CUDA_PATH') and p]
-    candidates.extend([Path(sys.prefix)/'Lib/site-packages/nvidia/cublas/bin',
-                       Path.home()/'AppData/Local/Programs/Ollama/lib/ollama/cuda_v12'])
-    candidates.extend(Path(p) for p in os.get_exec_path() if Path(p).is_absolute())
-    for folder in candidates:
-        if all((folder/name).is_file() for name in ('cublas64_12.dll','cublasLt64_12.dll')):
-            os.environ['PATH']=str(folder)+os.pathsep+os.environ.get('PATH','')
-            return True
-    return False
+bundle = Path(__file__).resolve().parent / 'voice'
+if not (bundle / 'runtime' / 'python.exe').is_file():
+    sys.path.insert(0, str(Path.home() / '.dsh' / 'skydive-private' / 'asr-deps'))
 
-has_cuda=cuda_available()
-import numpy as np
-from faster_whisper import WhisperModel
-from faster_whisper.vad import get_speech_timestamps, VadOptions
-import ctranslate2
+RATE = 16000
+MAX_UTTERANCE = RATE * 13
+SILENCE_MS = 520
+PARTIAL_MS = 550
 
-# ctranslate2 的模型对象不是线程安全的：预览线程和整句识别必须互斥。
-lock=threading.Lock()
+# Terms the local models get wrong most often. voice-hotwords.txt adds more.
+BUILTIN_HOTWORDS = [
+    '剪贴板', '收藏夹', '记事本', '浏览器', '文件夹', '回收站', '任务管理器', '控制面板',
+    '微信', '钉钉', '飞书', '浏览器开发者工具', '终端', '命令行', '资源管理器',
+    '深度求索', '小红书', '知乎', '哔哩哔哩', '淘宝', '支付宝',
+    'DeepSeek', 'Codex', 'Claude', 'Cursor', 'GitHub', 'npm', 'Python', 'PowerShell',
+    'Excel', 'Word', 'Chrome', 'Edge', 'VS Code', 'Obsidian', 'Figma', 'Notion',
+    'Skydive', 'DSH', 'MCP',
+]
+
+
+def tag_clean(text):
+    """Drop SenseVoice's <|zh|><|NEUTRAL|><|Speech|> markers."""
+    return re.sub(r'<\|[^|]*\|>', '', text or '')
+
 
 def simplified(text):
-    if not text:return ''
-    buf=ctypes.create_unicode_buffer(2*len(text)+2)
-    ok=ctypes.windll.kernel32.LCMapStringW(0x804,0x02000000,text,-1,buf,len(buf))
+    if not text:
+        return ''
+    buf = ctypes.create_unicode_buffer(2 * len(text) + 2)
+    ok = ctypes.windll.kernel32.LCMapStringW(0x804, 0x02000000, text, -1, buf, len(buf))
     return buf.value if ok else text
 
-def load():
-    model_path=str(bundle/'small') if (bundle/'small').exists() else 'small'
-    if has_cuda:
-        try:
-            if ctranslate2.get_cuda_device_count():
-                m=WhisperModel(model_path,device='cuda',compute_type='float16',local_files_only=True)
-                # Run an actual decode before claiming that this machine supports CUDA.
-                recognize(m,np.zeros(16000,dtype='float32'),True)
-                return m
-        except (RuntimeError,ValueError,OSError):
-            pass
-    return WhisperModel(model_path,device='cpu',compute_type='int8',cpu_threads=6,local_files_only=True)
 
-def recognize(model, audio, preview=False):
-    with lock:
-        segments,_=model.transcribe(audio,language='zh',beam_size=1 if preview else 5,without_timestamps=preview,temperature=0,
-            condition_on_previous_text=False,word_timestamps=not preview,
-            initial_prompt='以下是普通话电脑操作指令，使用简体中文。微信，浏览器，文件夹，剪贴板，收藏夹，记事本，DeepSeek，Codex，Excel，Chrome。')
-        text=[]
-        scores=[]
-        for s in segments:
-            if s.no_speech_prob>0.65 or s.avg_logprob < -1.1:
+def load_hotwords():
+    words = list(BUILTIN_HOTWORDS)
+    for name in ('voice-hotwords.txt',):
+        for folder in (Path(__file__).resolve().parent, Path.home() / '.dsh' / 'skydive-private'):
+            path = folder / name
+            try:
+                for line in path.read_text(encoding='utf-8').splitlines():
+                    line = line.strip()
+                    if line and not line.startswith('#') and line not in words:
+                        words.append(line)
+            except OSError:
+                pass
+    return words
+
+
+HOTWORDS = load_hotwords()
+ASCII_WORD = re.compile(r'[A-Za-z][A-Za-z0-9 .+#-]{0,24}')
+
+
+def nearby(a, b):
+    """Cheap similarity for same-length-ish CJK/ASCII tokens (no pinyin deps)."""
+    if not a or not b or abs(len(a) - len(b)) > 1:
+        return 0.0
+    same = sum(1 for x, y in zip(a, b) if x == y)
+    return same / max(len(a), len(b))
+
+
+def fix_hotwords(text):
+    """Snap near-miss tokens onto the vocabulary: jian tie ban -> jian qie ban."""
+    if not text or not HOTWORDS:
+        return text
+    # ASCII terms first: models like to lower-case or split them.
+    def ascii_fix(match):
+        word = match.group(0)
+        low = word.lower().strip()
+        for term in HOTWORDS:
+            if not term.isascii():
                 continue
-            text.append(s.text)
-            scores.extend(w.probability for w in s.words or [] if w.word.strip())
-    phrase=simplified(''.join(text).strip().strip('，。！？'))
-    phrase=re.sub(r'(?<=[一-鿿]) +(?=[一-鿿])','',phrase)
-    phrase=phrase.replace('简贴板','剪贴板')
-    phrase=re.sub(r'(网页|页面|网址)(加入|添加到)收藏家',r'\1\2收藏夹',phrase)
-    phrase=re.sub(r'(粘贴到|复制到|打开|写入)计师本',r'\1记事本',phrase)
-    score=float(np.mean(scores)) if scores and min(scores)>=.25 else 0.
-    return phrase,score
-
-def emit(kind, **values):
-    print(json.dumps(dict(kind=kind, **values),ensure_ascii=True),flush=True)
-
-# 一句话到 13 秒就强制切分，避免用户一直说下去导致字幕和指令无限积压。
-MAX_UTTERANCE=16000*13
-SILENCE_MS=520
-PARTIAL_MS=700
-
-class Preview:
-    """Only one in-flight hypothesis. Never build a queue of stale audio."""
-    def __init__(self,model):
-        self.model=model
-        self.pool=ThreadPoolExecutor(max_workers=1)
-        self.future=None
-        self.last=''
-        self.closed=False
-        self.period=6400 if model.model.device=='cuda' else 19200
-        self.next_at=9600
-
-    def update(self,data):
-        if len(data)<self.next_at or (self.future and not self.future.done()):return
-        self.next_at=len(data)+self.period
-        self.future=self.pool.submit(self.decode,data.copy())
-
-    def decode(self,audio):
-        # Only show hypotheses after the voice detector has found speech.
-        spans=get_speech_timestamps(audio.copy(),VadOptions(min_speech_duration_ms=140))
-        if not spans or len(audio)-spans[-1]['end']>8000:return
-        text,_=recognize(self.model,audio,True)
-        if text and text!=self.last and not self.closed:
-            self.last=text
-            emit('partial',text=text)
-
-    def close(self):
-        self.closed=True
-        self.pool.shutdown(wait=True,cancel_futures=True)
+            if low == term.lower() or nearby(low, term.lower()) >= 0.85:
+                return term
+        return word
+    text = ASCII_WORD.sub(ascii_fix, text)
+    # CJK: compare each 2..4 char window against terms of the same length.
+    terms = [t for t in HOTWORDS if not t.isascii() and 2 <= len(t) <= 5]
+    for term in terms:
+        n = len(term)
+        for i in range(0, max(0, len(text) - n + 1)):
+            window = text[i:i + n]
+            if window != term and window.isascii() is False and nearby(window, term) >= 0.75:
+                text = text[:i] + term + text[i + n:]
+                break
+    text = text.replace('简贴板', '剪贴板').replace('剪切版', '剪贴板')
+    return text
 
 
-class Segmenter:
-    """把连续音频切成一句话：只看最近一窗的语音活动，避免整段反复跑 VAD。"""
-    def __init__(self,rate=16000):
-        self.rate=rate
-        self.pre=[]
-        self.utt=[]
-        self.speaking=False
-        self.silent=0.0
-        self.window=VadOptions(threshold=.46,min_speech_duration_ms=180,min_silence_duration_ms=260,speech_pad_ms=60)
+def tidy(text):
+    text = simplified(tag_clean(text)).strip().strip('，。！？、')
+    text = re.sub(r'(?<=[一-鿿]) +(?=[一-鿿])', '', text)
+    return fix_hotwords(text)
+
+
+class EnergyVad:
+    """Fallback endpointing when sherpa-onnx is unavailable."""
+
+    def __init__(self, frame_ms=20, silence_ms=SILENCE_MS, pad_ms=200):
+        self.frame = RATE * frame_ms // 1000
+        self.silence = silence_ms
+        self.pad = RATE * pad_ms // 1000
+        self.noise = 0.004
+        self.buf = []
+        self.speaking = False
+        self.quiet = 0
 
     def reset(self):
-        self.pre=[]
-        self.utt=[]
-        self.speaking=False
-        self.silent=0.0
+        self.buf = []
+        self.speaking = False
+        self.quiet = 0
 
-    def size(self):
-        return sum(len(x) for x in self.utt)
+    def feed(self, block):
+        """Return finished utterance (float32) or None."""
+        for start in range(0, len(block) - self.frame + 1, self.frame):
+            frame = block[start:start + self.frame]
+            rms = float((frame * frame).mean()) ** 0.5
+            voice = rms > max(self.noise * 3.2, 0.006)
+            if not voice:
+                self.noise = 0.98 * self.noise + 0.02 * rms
+            if voice:
+                if not self.speaking:
+                    self.buf = [frame]
+                    self.speaking = True
+                else:
+                    self.buf.append(frame)
+                self.quiet = 0
+            elif self.speaking:
+                self.buf.append(frame)
+                self.quiet += self.frame * 1000 // RATE
+                if self.quiet >= self.silence:
+                    out = gather(self.buf)
+                    self.reset()
+                    return out
+        if self.speaking and sum(len(x) for x in self.buf) >= MAX_UTTERANCE:
+            out = gather(self.buf)
+            self.reset()
+            return out
+        return None
 
-    def feed(self,block):
-        """返回 (整句音频 or None, 是否被长度上限强行切断)。"""
-        ms=len(block)/self.rate*1000
-        win=np.concatenate(self.pre[-5:]+[block]) if self.pre else block
-        spans=get_speech_timestamps(win.copy(),self.window) if win.size>=self.rate//2 else []
-        if spans:
-            if not self.speaking:
-                self.utt=list(self.pre[-6:])
-                self.speaking=True
-            self.utt.append(block)
-            self.silent=0.0
-        elif self.speaking:
-            self.utt.append(block)
-            self.silent+=ms
-        else:
-            self.pre.append(block)
-            self.pre=self.pre[-8:]
-            return None,False
-        forced=self.size()>=MAX_UTTERANCE
-        if not forced and self.silent<SILENCE_MS:
-            return None,False
-        audio=np.concatenate(self.utt)
-        if not forced:audio=audio[:max(1600,len(audio)-int(self.rate*self.silent/1000)+int(self.rate*0.18))]
-        self.reset()
-        return audio.copy(),forced
+    def progress(self):
+        return gather(self.buf) if self.speaking and self.buf else None
 
 
-def capture(stream, auto, stop, preview=None):
-    # Retain leading consonants and negations. Only trim long stretches of silence.
-    data=np.zeros(16000*30,dtype=np.float32)
-    pos=0
-    opts=VadOptions(threshold=.46,min_speech_duration_ms=160,min_silence_duration_ms=350,speech_pad_ms=180)
-    emit('listening')
-    while pos<len(data) and not stop.is_set():
-        block,overflow=stream.read(1600)
-        if overflow:
-            raise RuntimeError('overflow')
-        data[pos:pos+1600]=block[:,0]
-        pos+=1600
-        if preview is not None:preview.update(data[:pos])
-        if auto and pos%3200==0:
-            start=max(0,pos-48000)
-            spans=get_speech_timestamps(data[start:pos].copy(),opts)
-            if spans and pos-start-spans[-1]['end']>=8800:
-                break
-    if not pos:
-        return None,False
-    spans=get_speech_timestamps(data[:pos].copy(),opts)
+def gather(chunks):
+    import numpy as np
+    if not chunks:
+        return np.zeros(0, dtype='float32')
+    return np.concatenate(chunks).astype('float32')
+
+
+def silero_vad_available():
+    return (bundle / 'silero_vad.onnx').is_file()
+
+
+class SileroVad:
+    """sherpa-onnx VoiceActivityDetector wrapper; 512-sample windows at 16 kHz."""
+
+    def __init__(self):
+        import sherpa_onnx
+        cfg = sherpa_onnx.VadModelConfig()
+        cfg.silero_vad.model = str(bundle / 'silero_vad.onnx')
+        cfg.silero_vad.threshold = 0.5
+        cfg.silero_vad.min_silence_duration = 0.35
+        cfg.silero_vad.min_speech_duration = 0.20
+        cfg.sample_rate = RATE
+        self.vad = sherpa_onnx.VoiceActivityDetector(cfg, buffer_size_in_seconds=30)
+        self.pending = []
+        self.carry = None
+
+    def reset(self):
+        self.pending = []
+
+    def feed(self, block):
+        import numpy as np
+        data = block if self.carry is None else np.concatenate([self.carry, block])
+        done = None
+        offset = 0
+        while offset + 512 <= len(data):
+            window = data[offset:offset + 512]
+            self.vad.accept_waveform(window)
+            offset += 512
+            if self.vad.is_speech_detected():
+                self.pending.append(window)
+            while not self.vad.empty():
+                segment = self.vad.pop()
+                samples = np.array(segment.samples, dtype='float32')
+                if samples.size >= RATE // 5:
+                    done = samples
+                self.pending = []
+        self.carry = data[offset:].copy() if offset < len(data) else None
+        return done
+
+    def progress(self):
+        return gather(self.pending) if self.pending else None
+
+
+def rms_vad(audio, frame_ms=20, min_speech_ms=200, max_gap_ms=300):
+    """Return [(start,end)] in samples for a buffer that already contains speech."""
+    import numpy as np
+    frame = RATE * frame_ms // 1000
+    if audio.size < frame:
+        return []
+    frames = audio[:len(audio) // frame * frame].reshape(-1, frame)
+    energy = (frames * frames).mean(axis=1) ** 0.5
+    floor = float(np.percentile(energy, 20))
+    voiced = energy > max(floor * 3.0, 0.006)
+    spans = []
+    start = None
+    for i, flag in enumerate(voiced):
+        if flag and start is None:
+            start = i
+        elif not flag and start is not None:
+            if (i - start) * frame_ms >= min_speech_ms:
+                spans.append((start * frame, i * frame))
+            start = None
+    if start is not None:
+        spans.append((start * frame, len(voiced) * frame))
     if not spans:
-        return None,False
-    return data[max(0,spans[0]['start']-6400):pos].copy(),pos==len(data)
+        return []
+    merged = [list(spans[0])]
+    for begin, end in spans[1:]:
+        if begin - merged[-1][1] <= RATE * max_gap_ms // 1000:
+            merged[-1][1] = end
+        else:
+            merged.append([begin, end])
+    return [(a, b) for a, b in merged]
+
+
+class Preview:
+    """One in-flight hypothesis; text only ever grows (stable prefix)."""
+
+    def __init__(self, decode):
+        from concurrent.futures import ThreadPoolExecutor
+        self.decode = decode
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.future = None
+        self.shown = ''
+        self.closed = False
+
+    def update(self, audio):
+        if audio is None or audio.size < RATE // 2 or self.closed:
+            return
+        if self.future and not self.future.done():
+            return
+        self.future = self.pool.submit(self.run, audio.copy())
+
+    def run(self, audio):
+        try:
+            text, _ = self.decode(audio, True)
+        except Exception:
+            return
+        text = text or ''
+        if self.closed or not text:
+            return
+        if self.shown and not text.startswith(self.shown):
+            # Only accept a rewrite when it keeps most of what is already on screen.
+            keep = 0
+            for a, b in zip(self.shown, text):
+                if a != b:
+                    break
+                keep += 1
+            if keep < max(1, len(self.shown) - 2):
+                return
+        if len(text) < len(self.shown):
+            return
+        if text != self.shown:
+            self.shown = text
+            emit('partial', text=text, stable=True)
+
+    def close(self):
+        self.closed = True
+        self.pool.shutdown(wait=True, cancel_futures=True)
+
+
+class SenseBackend:
+    kind = 'sensevoice'
+    device = 'cpu'
+
+    def __init__(self):
+        import sherpa_onnx
+        folder = bundle / 'sensevoice'
+        model = folder / 'model.int8.onnx'
+        tokens = folder / 'tokens.txt'
+        if not model.is_file() or not tokens.is_file():
+            raise RuntimeError('sensevoice model missing')
+        threads = max(2, min(6, os.cpu_count() or 4))
+        self.rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+            model=str(model), tokens=str(tokens), num_threads=threads,
+            use_itn=True, debug=False, language='zh')
+
+    def score(self, text):
+        """Heuristic confidence: SenseVoice exposes no per-token probability."""
+        if not text:
+            return 0.0
+        value = 0.82
+        if len(text) <= 3:
+            value -= 0.12
+        if re.search(r'(.)\1{3,}', text):
+            value -= 0.25
+        if len(set(text)) <= max(1, len(text) // 3):
+            value -= 0.1
+        return max(0.3, min(0.95, value))
+
+    def decode(self, audio, preview=False):
+        import numpy as np
+        if audio is None or audio.size == 0:
+            return '', 0.0
+        stream = self.rec.create_stream()
+        stream.accept_waveform(RATE, np.asarray(audio, dtype='float32'))
+        self.rec.decode_stream(stream)
+        text = tidy(getattr(stream.result, 'text', ''))
+        return text, self.score(text)
+
+    def warm(self):
+        import numpy as np
+        self.decode(np.zeros(RATE, dtype='float32'))
+
+
+class WhisperBackend:
+    kind = 'whisper'
+    device = 'cpu'
+
+    def __init__(self):
+        import ctranslate2
+        from faster_whisper import WhisperModel
+        self.model = None
+        path = str(bundle / 'small') if (bundle / 'small').exists() else 'small'
+        if self.cuda():
+            try:
+                if ctranslate2.get_cuda_device_count():
+                    model = WhisperModel(path, device='cuda', compute_type='float16', local_files_only=True)
+                    self.model = model
+                    self.device = 'cuda'
+                    return
+            except (RuntimeError, ValueError, OSError):
+                self.model = None
+        self.model = WhisperModel(path, device='cpu', compute_type='int8', cpu_threads=6, local_files_only=True)
+
+    @staticmethod
+    def cuda():
+        if os.environ.get('SKYDIVE_ASR_DEVICE') == 'cpu':
+            return False
+        for name, value in list(os.environ.items()):
+            if name.startswith('CUDA_PATH') and value:
+                folder = Path(value) / 'bin'
+                if all((folder / dll).is_file() for dll in ('cublas64_12.dll', 'cublasLt64_12.dll')):
+                    os.environ['PATH'] = str(folder) + os.pathsep + os.environ.get('PATH', '')
+                    return True
+        return False
+
+    def decode(self, audio, preview=False):
+        prompt = '以下是普通话电脑操作指令，使用简体中文。' + '，'.join(HOTWORDS[:24]) + '。'
+        options = dict(language='zh', beam_size=1 if preview else 5,
+                       without_timestamps=preview, temperature=0.0,
+                       condition_on_previous_text=False,
+                       word_timestamps=not preview, initial_prompt=prompt)
+        try:
+            segments, _ = self.model.transcribe(audio, hotwords=HOTWORDS[:200], **options)
+        except TypeError:  # older faster-whisper without hotwords
+            segments, _ = self.model.transcribe(audio, **options)
+        text, probs = [], []
+        for seg in segments:
+            if seg.no_speech_prob > 0.65 or seg.avg_logprob < -1.1:
+                continue
+            text.append(seg.text)
+            probs.extend(w.probability for w in seg.words or [] if w.word.strip())
+        phrase = tidy(''.join(text))
+        score = float(sum(probs) / len(probs)) if probs and min(probs) >= 0.25 else 0.0
+        return phrase, score
+
+
+def load_backend():
+    notes = []
+    if (bundle / 'sensevoice' / 'model.int8.onnx').is_file():
+        try:
+            backend = SenseBackend()
+            backend.warm()
+            return backend, notes
+        except Exception as error:  # sherpa missing, model corrupt, ...
+            notes.append('sensevoice: ' + str(error)[:120])
+    try:
+        return WhisperBackend(), notes
+    except Exception as error:
+        notes.append('whisper: ' + str(error)[:120])
+        raise RuntimeError('; '.join(notes))
+
+
+def emit(kind, **values):
+    print(json.dumps(dict(kind=kind, **values), ensure_ascii=True), flush=True)
+
+
+def make_vad(backend):
+    if silero_vad_available():
+        try:
+            return SileroVad(), 'silero'
+        except Exception:
+            pass
+    return EnergyVad(), 'energy'
 
 
 class Reader:
     """Dedicated capture thread: decoding never starves the microphone."""
-    def __init__(self,stream,stop):
-        self.stream=stream
-        self.stop=stop
-        self.queue=Queue(maxsize=320)
-        self.overflow=False
-        self.thread=threading.Thread(target=self.run,daemon=True)
+
+    def __init__(self, stream, stop):
+        self.stream = stream
+        self.stop = stop
+        self.queue = Queue(maxsize=320)
+        self.overflow = False
+        self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
 
     def run(self):
         while not self.stop.is_set():
             try:
-                block,overflow=self.stream.read(1600)
+                block, overflow = self.stream.read(1600)
             except Exception:
                 return
-            if overflow:self.overflow=True
+            if overflow:
+                self.overflow = True
             try:
-                self.queue.put(block[:,0],timeout=.5)
+                self.queue.put(block[:, 0], timeout=.5)
             except Exception:
                 pass
 
@@ -215,85 +454,129 @@ class Reader:
             return None
 
 
-def stream_mode(model, stop, flush, preview):
-    """实时模式：一直听，按句输出 final；执行 AI 时也不停麦克风。"""
+def stream_mode(backend, stop, flush):
     import sounddevice as sd
-    seg=Segmenter()
-    part=Preview(model)
-    emit('state',listening=True)
-    with sd.InputStream(channels=1,samplerate=16000,dtype='float32',latency='high') as stream:
-        reader=Reader(stream,stop)
-        last_partial=0
+    vad, kind = make_vad(backend)
+    part = Preview(backend.decode)
+    emit('state', listening=True, vad=kind, backend=backend.kind)
+    with sd.InputStream(channels=1, samplerate=RATE, dtype='float32', latency='high') as stream:
+        reader = Reader(stream, stop)
+        last = 0.0
+        clock = 0.0
         while not stop.is_set():
             if flush.is_set():
                 flush.clear()
-                seg.reset()
+                vad.reset()
                 part.close()
-                part=Preview(model)
+                part = Preview(backend.decode)
                 continue
-            block=reader.next()
-            if block is None:continue
-            audio,forced=seg.feed(block)
+            block = reader.next()
+            if block is None:
+                continue
+            clock += len(block) * 1000 / RATE
+            audio = vad.feed(block)
             if audio is None:
-                if seg.speaking:
-                    now=len(seg.utt)*1000/16000
-                    if now-last_partial>=PARTIAL_MS:
-                        last_partial=now
-                        part.update(np.concatenate(seg.utt) if seg.utt else np.zeros(0,dtype=np.float32))
+                current = vad.progress()
+                if current is not None and clock - last >= PARTIAL_MS:
+                    last = clock
+                    part.update(current)
                 continue
-            last_partial=0
+            last = clock
             part.close()
-            part=Preview(model)
-            if audio.size<1600*3:
+            part = Preview(backend.decode)
+            if audio.size < RATE // 5:
                 continue
-            text,score=recognize(model,audio)
-            if forced:score=0.
-            emit('final',text=text,score=score,ms=int(audio.size/16))
-        emit('state',listening=False)
+            text, score = backend.decode(audio)
+            if not text:
+                continue
+            emit('final', text=text, score=score, ms=int(audio.size / 16))
+    emit('state', listening=False)
+
+
+def capture(stream, auto, stop):
+    """Manual/auto one-shot capture: keep leading consonants, trim only silence."""
+    import numpy as np
+    data = np.zeros(RATE * 30, dtype='float32')
+    pos = 0
+    emit('listening')
+    vad = EnergyVad(silence_ms=450)
+    while pos < len(data) and not stop.is_set():
+        block, overflow = stream.read(1600)
+        if overflow:
+            raise RuntimeError('overflow')
+        data[pos:pos + 1600] = block[:, 0]
+        pos += 1600
+        if auto and vad.feed(block[:, 0]) is not None:
+            break
+    if not pos:
+        return None, False
+    spans = rms_vad(data[:pos].copy())
+    if not spans:
+        return None, False
+    start = max(0, spans[0][0] - 6400)
+    return data[start:pos].copy(), pos == len(data)
 
 
 def worker():
     import sounddevice as sd
-    commands=Queue()
-    stop=threading.Event()
-    flush=threading.Event()
+    commands = Queue()
+    stop = threading.Event()
+    flush = threading.Event()
+
     def reader():
         for line in sys.stdin:
-            line=line.strip().lstrip('\ufeff')
-            if line=='finish':
+            line = line.strip().lstrip('\ufeff')
+            if line == 'finish':
                 stop.set()
-            elif line=='flush':
+            elif line == 'flush':
                 flush.set()
-            elif line in ('manual','auto','stream'):
+            elif line in ('manual', 'auto', 'stream'):
                 commands.put(line)
-        os._exit(0)  # parent went away; drop microphone and all buffered audio
-    threading.Thread(target=reader,daemon=True).start()
-    model=load()
-    emit('ready',device=model.model.device)
+        os._exit(0)
+
+    backend, notes = load_backend()
+    emit('ready', device=backend.device, backend=backend.kind, notes=' | '.join(notes))
     while True:
-        mode=commands.get()
+        mode = commands.get()
         try:
-            if mode=='stream':
-                stream_mode(model,stop,flush,None)
+            if mode == 'stream':
+                stream_mode(backend, stop, flush)
             else:
-                preview=None
-                try:
-                    with sd.InputStream(channels=1,samplerate=16000,dtype='float32',latency='high') as stream:
-                        audio,limit=capture(stream,mode=='auto',stop,preview)
-                finally:
-                    if preview is not None:preview.close()
+                with sd.InputStream(channels=1, samplerate=RATE, dtype='float32', latency='high') as stream:
+                    audio, limit = capture(stream, mode == 'auto', stop)
                 if audio is None:
                     emit('empty')
                 else:
                     emit('decoding')
-                    text,score=recognize(model,audio)
+                    text, score = backend.decode(audio)
                     del audio
-                    emit('result',text=text,score=0 if limit else score)
+                    emit('result', text=text, score=0 if limit else score)
         except Exception:
             emit('error')
         finally:
             stop.clear()
             flush.clear()
 
-if __name__=='__main__':
-    worker()
+
+def transcribe_file(path):
+    import numpy as np, wave
+    with wave.open(path, 'rb') as handle:
+        frames = handle.readframes(handle.getnframes())
+        rate = handle.getframerate()
+        channels = handle.getnchannels()
+    data = np.frombuffer(frames, dtype='<i2').astype('float32') / 32768.0
+    if channels > 1:
+        data = data.reshape(-1, channels).mean(axis=1)
+    if rate != RATE:
+        idx = np.linspace(0, len(data) - 1, int(len(data) * RATE / rate))
+        data = np.interp(idx, np.arange(len(data)), data).astype('float32')
+    backend, notes = load_backend()
+    text, score = backend.decode(data)
+    print(json.dumps(dict(kind='file', backend=backend.kind, text=text, score=score, notes=notes), ensure_ascii=True))
+
+
+if __name__ == '__main__':
+    if len(sys.argv) > 1 and sys.argv[1] == '--file':
+        transcribe_file(sys.argv[2])
+    else:
+        worker()

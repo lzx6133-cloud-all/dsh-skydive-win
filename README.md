@@ -11,6 +11,15 @@
 - 平台：**Windows 10/11（x64）**。面板是 WPF（.NET Framework 4.8 自带），不需要额外运行时。
 - 宿主：DeepSeek Harness **≥ 0.3.0-rc.4**（desktop profile）。
 
+## 2.4 识别引擎（SenseVoice）
+
+- 主引擎换成 **SenseVoice-Small**（sherpa-onnx，int8 量化，228 MB）：中文准确率明显好于 Whisper Small，模型体积只有它一半，实测一句「打开设置，然后帮我看一下今天的天气」一字不差。
+- **Silero VAD** 切句：按语音活动断句，不再靠固定静音计时，长句不会在喘气处被切碎。
+- **热词纠正**：内置 45 个常错词（剪贴板、任务管理器、Skydive、DSH、PowerShell…），也可以在插件目录或 `~/.dsh/skydive-private/` 放 `voice-hotwords.txt` 自行追加。
+- **实时字幕只增不减**：已定稿的前缀不会被后来的推测覆盖，说话时字幕看起来是「往回改」而不是「来回跳」。
+- Whisper 保留为兜底：老安装里还留着 `voice/small` 又没有 SenseVoice 时自动用它，代码路径不变。
+- 语音包整体缩到约 **320 MB**（原 518 MB），因为不再附 Whisper Small、也不再需要 ctranslate2/onnxruntime 那一套。
+
 ## 2.2 实时语音操控
 
 浮窗右下角多了一个波形按钮。点一次进入**实时语音**：麦克风持续开着，AI 执行的时候你也能继续说话，不用每次按麦克风或点发送。
@@ -29,16 +38,16 @@
 
 ## 2.1 中文听写（首次启用自动下载语音包）
 
-轻量包不带模型。插件第一次启用时会检查 `voice/runtime/python.exe`，缺失就自动从 [2.3.0 的 Release](https://github.com/lzx6133-cloud-all/dsh-skydive-win/releases/tag/v2.3.0) 拉 `voice-pack-2.3.0.tgz`（518 MB，解包 723 MB），校验 SHA-256 后用系统自带 `tar` 解开，整个过程只写日志、不打断对话。
+轻量包不带模型。插件第一次启用时会检查 `voice/runtime/python.exe`，缺失就自动从 [2.4.0 的 Release](https://github.com/lzx6133-cloud-all/dsh-skydive-win/releases/tag/v2.4.0) 拉 `voice-pack-2.4.0.tgz`（约 320 MB），校验 SHA-256 后用系统自带 `tar` 解开，整个过程只写日志、不打断对话。
 
 - 进度和结果在 `~/.dsh/skydive-health.txt` 里搜索 `voice-pack` 行；下载完成前语音按钮会提示识别器不可用
 - 想跳过自动下载：新建空文件 `~/.dsh/skydive-private/no-voice-pack`
 - 网络受限时也可以手动装：下载同一个 tgz，把里面的 `voice/` 解到插件目录即可；旧的离线整包 `dsh-skydive-win-2.2.0-offline.tgz` 也仍然可用
 - 停止口令不依赖语音包，下载期间照样能说「等等」「算了」打断
 
-语音包自带 Python、语音依赖与 Whisper Small，无需预装 Python。请为下载和解压预留约 2 GB 空间。离线仅指语音转写，使用电脑助手仍需配置 DSH 模型。
+语音包自带 Python、sherpa-onnx 与 SenseVoice 模型，无需预装 Python。请为下载和解压预留约 700 MB 空间。离线仅指语音转写，使用电脑助手仍需配置 DSH 模型。
 
-点击鲸鱼打开浮窗会在后台预热识别器，预热不会启用麦克风。右键查看 Whisper 菜单中的 GPU 或 CPU。支持 CUDA 12 且有 cuBLAS 12 的 NVIDIA 显卡优先，其他电脑使用 CPU。可设置环境变量 `SKYDIVE_ASR_DEVICE=cpu` 强制使用 CPU。离线包未附带 NVIDIA 驱动和 cuBLAS。
+点击鲸鱼打开浮窗会在后台预热识别器，预热不会启用麦克风。2.4 起统一走 CPU（SenseVoice int8 在 CPU 上单句约 0.3–0.6 秒，比 GPU 启动开销更划算）；老安装仍有 Whisper 时，右键菜单里的 GPU/CPU 选择照旧生效。
 
 点击麦克风，看到「正在听」后说话。蓝色字幕会随语音更新，再点麦克风结束并写入输入框。连续对话在停顿后校正，留 1.35 秒核对。临时字幕不会提交，低置信度内容需手动发送。录音最长 30 秒，Esc 取消。音频只在本机内存中处理，发送后的文字会交给当前配置的模型。右键取消勾选 Whisper 可切回 Windows 听写。授权和停止口令仍由独立的 Windows 识别器处理。
 

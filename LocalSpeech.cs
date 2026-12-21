@@ -35,7 +35,7 @@ partial class PanelApp {
   var bundled=Path.Combine(root,@"voice\runtime\python.exe");
   if(File.Exists(bundled)&&File.Exists(Path.Combine(root,@"voice\small\model.bin")))pythonPath=bundled;
   bool enabled=!String.IsNullOrWhiteSpace(pythonPath)&&Path.IsPathRooted(pythonPath)&&File.Exists(pythonPath)&&File.Exists(Path.Combine(root,"asr.py"));
-  localOption=new MenuItem{Header="Whisper 本地中文听写",IsCheckable=true,IsChecked=enabled,IsEnabled=enabled,
+  localOption=new MenuItem{Header="本地中文听写（SenseVoice）",IsCheckable=true,IsChecked=enabled,IsEnabled=enabled,
     ToolTip=enabled?"取消勾选可切回 Windows 听写":"需要安装本地识别组件"};
   menu.Items.Add(localOption);
   localOption.Click+=(o,e)=>{EndConversation();StopDictation();CloseWorker();WarmLocal();};
@@ -59,7 +59,7 @@ partial class PanelApp {
   live=true;localActive=true;listening=true;autoListening=false;returned=true;capturing=false;
   send.IsEnabled=false;State("实时语音 · 正在听");
   try{EnsureWorker();recognizer.StandardInput.WriteLine("stream");}
-  catch(Exception){live=false;localActive=false;listening=false;LocalError("Whisper 未启动 · 可右键切回系统听写");return;}
+  catch(Exception){live=false;localActive=false;listening=false;LocalError("本地识别未启动 · 可右键切回系统听写");return;}
   wave.Start();WaveTick();SyncVoice();Layout();
  }
  void StopLive(){
@@ -71,7 +71,7 @@ partial class PanelApp {
  }
  void ToggleLive(){
   if(live){StopLive();return;}
-  if(!localOption.IsChecked){State("实时语音需要 Whisper 本地识别");return;}
+  if(!localOption.IsChecked){State("实时语音需要本地识别");return;}
   if(token!=""||welcome.Visibility==System.Windows.Visibility.Visible||sid==""){State("请先处理当前提示");return;}
   EndConversation();CancelRead();StopDictation();StartLive();
  }
@@ -129,11 +129,11 @@ partial class PanelApp {
  void StartLocal(bool auto){
   StopCmd();localActive=true;autoListening=auto;listening=true;
   returned=false;capturing=false;send.IsEnabled=false;voiceTimeout.Start();
-  State("Whisper 正在准备 · 请稍候");
+    State("本地识别正在准备 · 请稍候");
   try{
    EnsureWorker();
    recognizer.StandardInput.WriteLine(auto?"auto":"manual");
-  }catch(Exception){LocalError("Whisper 未启动 · 可右键切回系统听写");}
+  }catch(Exception){LocalError("本地识别未启动 · 可右键切回系统听写");}
  }
  void EnsureWorker(){
    if(recognizer==null){
@@ -150,7 +150,7 @@ partial class PanelApp {
       if(line==null){
        bool retry=!forceCpu&&device!="CPU";
        if(retry)forceCpu=true;
-       LocalError(retry?"显卡识别未就绪 · 请重试 CPU 模式":"Whisper 未连接 · 可右键切回系统听写");
+        LocalError(retry?"显卡识别未就绪 · 请重试 CPU 模式":"本地识别未连接 · 可右键切回系统听写");
        if(retry)WarmLocal();
        return;
       }
@@ -170,7 +170,7 @@ partial class PanelApp {
   string kind=S(m,"kind");
   if(kind=="ready"){
    device=S(m,"device")=="cuda"?"GPU":"CPU";
-   localOption.Header="Whisper 本地中文听写 · "+device;
+    localOption.Header="本地中文听写（SenseVoice）· "+device;
    return;
   }
   if(kind=="state"){LiveState(m);return;}
@@ -180,7 +180,7 @@ partial class PanelApp {
   if(kind=="listening"){
    capturing=true;State(device+(autoListening?" · 正在听 · 停顿后发送":" · 正在听 · 再点结束"));return;
   }
-  if(kind=="decoding"){capturing=false;State("Whisper 正在识别…");return;}
+  if(kind=="decoding"){capturing=false;State("正在识别…");return;}
   if(kind=="error"){LocalError("听写失败 · 请检查默认麦克风或切换系统听写");return;}
   if(kind=="final"&&live){float s=0.9f;try{s=Convert.ToSingle(Get(m,"score"));}catch(Exception){}
    LiveFinal(S(m,"text"),s);return;}
