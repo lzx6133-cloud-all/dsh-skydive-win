@@ -63,7 +63,11 @@ async function download(pack, target, log, onProgress) {
   }
   const total = Number(response.headers.get('content-length') || pack.bytes || 0)
   const hash = createHash('sha256')
+  // Disk-full and permission errors surface as an async 'error' event; without a
+  // listener Node would kill the host process, so capture it and fail the pack.
+  let sinkError = null
   const sink = createWriteStream(target)
+  sink.on('error', (error) => { sinkError = error })
   let written = 0
   let lastReport = 0
   try {
@@ -81,6 +85,10 @@ async function download(pack, target, log, onProgress) {
   } catch (error) {
     sink.destroy()
     logLine(log, `下载中断：${error?.message || error}`)
+    return false
+  }
+  if (sinkError) {
+    logLine(log, `写入失败：${sinkError.message}`)
     return false
   }
   const digest = hash.digest('hex')

@@ -33,8 +33,9 @@ partial class PanelApp {
  }
  // Acknowledge a fresh audio boundary before routing between a card and desktop commands.
  void ResetUtterance(){
+  ResetWake();
   if(!live)return;
-  liveLast="";Partial("");
+  earlySent=candidate="";liveLast="";Partial("");
   boundary=Guid.NewGuid().ToString("N");
   try{recognizer.StandardInput.WriteLine("flush:"+boundary);}
   catch(Exception){LocalError("语音连接中断");}

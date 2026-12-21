@@ -50,7 +50,8 @@ export function prepare(choice){
    ...(cua?.config?.blockAnimations!==true&&existsSync(join(cli,'../../../dsh-cua-animations/native/bin/win32-x64/dsh-cua-animator.exe'))?
     [{id:'skydive-preview',name:'@deepseek-ai/dsh-cua-animations',config:{timeoutMs:1200}}]:[]),
    {id:'cua-provider-registry',name:'@deepseek-ai/dsh-computer-use'},
-   {id:'cua-windows',name:'@deepseek-ai/dsh-cua-windows',config:{blockSystemInput:cua?.config?.blockSystemInput!==false,requireSystemInputApproval:true,approvalTimeoutMs:120000}}]})
+   {id:'cua-windows',name:'@deepseek-ai/dsh-cua-windows',config:{blockSystemInput:cua?.config?.blockSystemInput!==false,requireSystemInputApproval:true,approvalTimeoutMs:120000,
+    inputGap:{activate:{quietForMs:750,maxWaitMs:2500,events:'all'},useSystemInput:{quietForMs:500,maxWaitMs:2000,events:'all'}}}}]})
  mkdirSync(work,{recursive:true})
  const patch=join(work,'panel.yml')
  writeFileSync(patch,yaml.dump(patches,{noRefs:true,lineWidth:-1}))

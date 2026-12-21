@@ -1,5 +1,9 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Skydive · DeepSeek Harness" Width="272" SizeToContent="Height" Topmost="True" WindowStyle="None" ResizeMode="NoResize" AllowsTransparency="True" Background="Transparent" FontFamily="Segoe UI, Microsoft YaHei UI" Foreground="#252729" FontSize="13" UseLayoutRounding="True">
 <Window.Resources>
+<SolidColorBrush x:Key="WarningFill" Color="#FFF0CE"/>
+<SolidColorBrush x:Key="WarningText" Color="#864900"/>
+<SolidColorBrush x:Key="InfoFill" Color="#DCE7FC"/>
+<SolidColorBrush x:Key="InfoText" Color="#214A98"/>
 <Style TargetType="Button">
 <Setter Property="Background" Value="Transparent"/><Setter Property="Foreground" Value="#DEDEDE"/><Setter Property="Width" Value="32"/><Setter Property="Height" Value="32"/><Setter Property="Cursor" Value="Hand"/>
 <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
@@ -25,9 +29,29 @@
  <Image Name="AppIcon" Visibility="Collapsed" Width="16" Height="16"/>
  <TextBlock Name="Mark" FontFamily="Segoe MDL2 Assets" FontSize="13" Text="&#xE770;" Foreground="#315EC7" VerticalAlignment="Center" HorizontalAlignment="Center"/>
 </Grid>
+<Border Name="Notice" Visibility="Collapsed" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="30,0,0,0" CornerRadius="10" Padding="8,3">
+<TextBlock Name="NoticeLabel" FontSize="11" FontWeight="SemiBold"/>
+</Border>
+<Button Name="PauseTaskButton" HorizontalAlignment="Right" Margin="0,3,65,0" Style="{StaticResource Pill}" Height="25" Padding="10,0" Background="#E0E9F1" Foreground="#263C54" Content="暂停" ToolTip="暂停并保留当前任务，继续时重新观察界面" Visibility="Collapsed"/>
+<Button Name="ExpandTask" HorizontalAlignment="Right" Margin="0,3,65,0" Style="{StaticResource Pill}" Height="25" Padding="10,0" Background="{StaticResource InfoFill}" Foreground="{StaticResource InfoText}" Content="展开" ToolTip="展开输入框，任务继续执行" Visibility="Collapsed"/>
+<Button Name="ContinueTask" HorizontalAlignment="Right" Margin="0,3,65,0" Style="{StaticResource Pill}" Background="#2658CB" Foreground="White" Height="25" Padding="10,0" Content="继续" ToolTip="重新观察目标窗口后继续" Visibility="Collapsed"/>
 <Button Name="Take" HorizontalAlignment="Right" Margin="0,3,5,0" Style="{StaticResource Pill}" Background="#DCE7FC" Foreground="#214A98" Height="25" Padding="10,0" Content="接管" ToolTip="停止自动操作并接管电脑" Visibility="Collapsed"/>
 <TextBlock Name="Status" Margin="30,8,68,6" HorizontalAlignment="Left" VerticalAlignment="Center" Foreground="#555B61" FontSize="12" TextTrimming="CharacterEllipsis"/>
 </Grid>
+<Border Name="TaskHistory" Visibility="Collapsed" Background="#ABFFFFFF" Margin="7,1,7,5" CornerRadius="10" Padding="4,2">
+<StackPanel>
+<Button Name="HistoryToggle" HorizontalAlignment="Stretch" Style="{StaticResource Pill}" Height="25" Padding="6,0" Foreground="#2E5184" Background="Transparent" ToolTip="最近 30 次工具调用，仅本次任务可见"/>
+<ScrollViewer Name="HistoryScroll" Visibility="Collapsed" MaxHeight="136" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="6,2,2,4">
+<StackPanel Name="HistoryList"/>
+</ScrollViewer>
+</StackPanel>
+</Border>
+<Border Name="QueuedRow" Visibility="Collapsed" Background="#A8FFFFFF" Margin="7,1,7,5" CornerRadius="10" Padding="9,3,3,3">
+<DockPanel>
+<Button Name="SkipQueued" DockPanel.Dock="Right" Style="{StaticResource Pill}" Height="23" Padding="8,0" Background="#E6EEF8" Foreground="#314C76" Content="移除" ToolTip="移除下一条，保留当前任务"/>
+<TextBlock Name="QueuedText" Foreground="#335182" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" FontSize="12" Margin="0,0,6,0"/>
+</DockPanel>
+</Border>
 <StackPanel Name="Body">
 <TextBox Name="Reply" FontFamily="Microsoft YaHei UI" Visibility="Collapsed" Margin="10,11,10,8" MaxHeight="158" IsReadOnly="True" />
 </StackPanel>
@@ -55,7 +79,7 @@
 <Border Name="Grip" Background="Transparent" Grid.Column="1" Width="10" HorizontalAlignment="Left" Cursor="SizeAll"/>
 <Grid Grid.Column="1" Margin="9,0,1,0">
 <TextBlock Name="Hint" Text="输入电脑指令" Margin="3,0,0,0" VerticalAlignment="Center" Foreground="#53575A" IsHitTestVisible="False"/>
-<TextBox Name="Input" Padding="0,4" FontSize="13" VerticalContentAlignment="Center" MinHeight="32" MaxHeight="106" AcceptsReturn="True" ToolTip="Enter 发送 · Shift + Enter 换行" AutomationProperties.Name="输入指令"/>
+<TextBox Name="Input" Padding="0,4" FontSize="13" VerticalContentAlignment="Center" MinHeight="32" MaxHeight="106" AcceptsReturn="True" ToolTip="Enter 发送 · Ctrl+Enter 发送并收起 · Shift + Enter 换行" AutomationProperties.Name="输入指令"/>
 </Grid>
 <Button Width="30" Height="30" Name="Voice" Grid.Column="2" ToolTip="语音输入" AutomationProperties.Name="语音输入"><Grid><Path Name="MicIcon" StrokeThickness="1.2" Stretch="Uniform" Width="12" Height="15" Data="M5,4 A3.5,3.5 0 0 1 12,4 V10 A3.5,3.5 0 0 1 5,10 Z M1.5,9.5 A7,7 0 0 0 15.5,9.5 M8.5,16.5 V20"/></Grid></Button>
 <Button Width="30" Height="30" Name="Live" Grid.Column="3" ToolTip="实时语音 · 点一次开启，操作期间继续说话" AutomationProperties.Name="实时语音">
@@ -69,8 +93,8 @@
 <Border Background="#F720252B" CornerRadius="16" Padding="16,14" BorderBrush="#3FFFFFFF" BorderThickness="1">
 <Border.Effect><DropShadowEffect ShadowDepth="3" Opacity=".24" BlurRadius="12" Direction="270"/></Border.Effect>
 <StackPanel>
-<TextBlock Text="Skydive 2.1" Foreground="#FFFFFF" FontSize="15" FontWeight="SemiBold" FontFamily="Microsoft YaHei UI"/>
-<TextBlock Margin="0,7,0,0" FontSize="12" FontFamily="Microsoft YaHei UI" TextWrapping="Wrap" Foreground="#C6CFD7" Text="右键可开启连续对话和朗读，默认关闭。执行时点「接管」或按 Ctrl + Alt + F8 停止操作。"/>
+<TextBlock Text="Skydive 2.9" Foreground="#FFFFFF" FontSize="15" FontWeight="SemiBold" FontFamily="Microsoft YaHei UI"/>
+<TextBlock Margin="0,7,0,0" FontSize="12" FontFamily="Microsoft YaHei UI" TextWrapping="Wrap" Foreground="#C6CFD7" Text="执行时点「暂停」保留任务，点「接管」停止操作。展开操作记录可查看每一步的状态。"/>
 <StackPanel Orientation="Horizontal" Margin="0,13,0,0">
 <Button Name="Star" Style="{StaticResource Pill}" Background="#FF2F6FED" Content="★  GitHub 点个 star"/>
 <Button Name="Start" Style="{StaticResource Pill}" Margin="8,0,0,0" Content="直接开始"/>

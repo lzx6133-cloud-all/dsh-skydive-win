@@ -49,7 +49,9 @@ partial class PanelApp {
    if(boundary==""||stream.Length!=prior)throw new Exception("stale audio");
    flush();say("选第九个");
    if(stream.Length!=prior)throw new Exception("out of bounds");
-   say("选第二个。");
+   wakeOnly.IsChecked=true;
+   say("选第二个。");if(token=="")throw new Exception("unaddressed answer");
+   say("大肥于选第二个。");wakeOnly.IsChecked=false;
    if(token!=""||!live||!liveWanted||!System.Text.Encoding.UTF8.GetString(stream.ToArray()).Contains("浏览器回到主页"))throw new Exception("choice failed");
    var sent=stream.Length;say("选第二个");
    if(stream.Length!=sent)throw new Exception("late answer escaped");
@@ -83,12 +85,128 @@ partial class PanelApp {
    Console.WriteLine("Voice replies, approval isolation, persistence and reconnect OK");
   }finally{StopLive();CloseWorker();busy=false;w.Hide();Layout();}
  }
+ void CheckTaskPanel(MemoryStream stream){
+  live=liveWanted=false;key="";busy=false;input.Clear();
+  wakeOnly.IsChecked=true;earlyMode.IsChecked=false;SaveFlowOptions();
+  wakeOnly.IsChecked=false;earlyMode.IsChecked=true;LoadFlowOptions();
+  if(!RequireWake||earlyMode.IsChecked)throw new Exception("options lost");
+  wakeOnly.IsChecked=false;earlyMode.IsChecked=true;SaveFlowOptions();LoadFlowOptions();
+  if(RequireWake||!earlyMode.IsChecked)throw new Exception("option change lost");
+  input.Text="draft";PanelEscape();
+  if(input.Text!="")throw new Exception("draft kept");
+  input.Text="example";SubmitEditor(true);
+  var size=stream.Length;var ticket=key;
+  SubmitEditor(false);
+  if(ticket==""||key!=ticket||stream.Length!=size||UI<Grid>("Strip").Visibility!=Visibility.Collapsed)throw new Exception("repeat enter");
+  Receive(new System.Collections.Generic.Dictionary<string,object>{{"kind","ack"},{"key",ticket},{"error","failed"}});
+  if(compactTask||input.Text!="example")throw new Exception("send failure lost draft");
+  SubmitEditor(true);
+  Receive(new System.Collections.Generic.Dictionary<string,object>{{"kind","ack"},{"key",key}});
+  var state=new System.Collections.Generic.Dictionary<string,object>{{"kind","state"},{"sid",sid},{"busy",true},{"phase","running"},{"steps",0},{"runId","test-task"},{"status","running"}};
+  Receive(state);
+  if(!compactTask||input.Text!=""||UI<Button>("Take").Visibility!=Visibility.Visible)throw new Exception("compact");
+  var pause=UI<Button>("PauseTaskButton");
+  if(pause.Visibility!=Visibility.Visible||!pause.IsEnabled)throw new Exception("pause missing in compact mode");
+  state["history"]=new object[]{new System.Collections.Generic.Dictionary<string,object>{{"number",1},{"outcome","error"},{"label","读取文件"},{"elapsed",123}}};
+  Receive(state);
+  if(UI<Border>("TaskHistory").Visibility==Visibility.Visible)throw new Exception("history covers compact mode");
+  size=stream.Length;
+  live=true;LiveFinal("查看操作记录",0.82f);live=false;
+  if(stream.Length!=size||!historyOpen||compactTask||historyErrors!=1||UI<StackPanel>("HistoryList").Children.Count!=1)throw new Exception("history command");
+  UI<Button>("HistoryToggle").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+  if(historyOpen)throw new Exception("history not folded");
+  pause.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+  if(pause.IsEnabled||stream.Length==size||pauseSent!="test-task")throw new Exception("manual pause missing");
+  size=stream.Length;PauseTask("manual");
+  if(stream.Length!=size)throw new Exception("duplicate pause");
+  token="q";secure=true;Layout();
+  if(pause.Visibility==Visibility.Visible||UI<Border>("TaskHistory").Visibility==Visibility.Visible)throw new Exception("approval clutter");
+  if(UI<TextBlock>("NoticeLabel").Text!="等待手动授权"||UI<StackPanel>("Ask").Visibility!=Visibility.Visible)throw new Exception("approval hidden");
+  token="";secure=false;Layout();
+  EnqueueVoice("first");EnqueueVoice("second");
+  UI<Button>("SkipQueued").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+  if(!UI<TextBlock>("QueuedText").Text.Contains("second")||!busy||voiceQueue.Count!=1)throw new Exception("queue removal");
+  state["phase"]="paused";state["busy"]=false;Receive(state);
+  if(compactTask||UI<Border>("QueuedRow").Visibility==Visibility.Visible||UI<TextBlock>("NoticeLabel").Text!="已暂停")throw new Exception("pause");
+  state.Remove("history");
+  state["phase"]="idle";Receive(state);
+  if(historyCount!=0||historyOpen||UI<StackPanel>("HistoryList").Children.Count!=0)throw new Exception("stale history");
+  input.Text="next";SubmitEditor(true);
+  Receive(new System.Collections.Generic.Dictionary<string,object>{{"kind","ack"},{"key",key}});
+  state["phase"]="running";state["busy"]=true;Receive(state);
+  state["phase"]="done";state["busy"]=false;Receive(state);
+  if(compactTask||UI<Grid>("Strip").Visibility!=Visibility.Visible)throw new Exception("no editor after done");
+  phase="idle";hideDetails=false;
+  Console.WriteLine("Compact editor, queue, notice, draft and voice settings OK");
+ }
+ void CheckFlow(MemoryStream stream){
+  live=liveWanted=true;key=liveLast="";busy=false;input.Clear();ClearFlow();
+  var start=stream.Length;
+  LiveFinal("今天天气很好",.82f);
+  LiveFinal("打开微信，今天天气很好",.82f);
+  if(submitted!="打开微信"||key=="")throw new Exception("joined speech");
+  key=liveLast="";start=stream.Length;
+  wakeOnly.IsChecked=true;
+  LiveFinal("打开浏览器",.82f);
+  LiveFinal("小鲸打开微信",.82f);
+  LiveFinal("大肥鱼？",.7f);
+  if(!Awake||stream.Length!=start)throw new Exception("standalone wake");
+  wakeUntil=DateTime.UtcNow.AddSeconds(-1);
+  LiveFinal("打开微信",.82f);
+  if(stream.Length!=start)throw new Exception("expired wake");
+  LiveFinal("大肥鱼",.7f);
+  LiveFinal("打开浏览器",.82f);
+  if(Awake||submitted!="打开浏览器"||key=="")throw new Exception("split wake");
+  key=liveLast="";start=stream.Length;
+  LiveFinal("打开设置",.82f);
+  PreviewVoice("大肥鱼打开微信");
+  if(stream.Length!=start||input.Text!="")throw new Exception("background accepted");
+  PreviewVoice("大肥鱼打开微信");
+  if(stream.Length==start||submitted!="打开微信")throw new Exception("missing early command");
+  LiveFinal("大肥鱼，打开微信，今天天气很好",.82f);
+  if(voiceQueue.Count!=0)throw new Exception("duplicate final");
+  wakeOnly.IsChecked=false;
+  LiveFinal("不对改成打开浏览器",.82f);
+  if(action!="replace"||replaceKey=="")throw new Exception("correction");
+  key="";busy=true;
+  LiveFinal("排队打开设置",.82f);
+  LiveFinal("下一项打开画图",.82f);
+  busy=false;phase="done";NextVoice();
+  if(submitted!="打开设置"||voiceQueue.Count!=1)throw new Exception("queue order");
+  LiveFinal("停",1);
+  if(voiceQueue.Count!=0)throw new Exception("stop");
+  key=liveLast="";live=liveWanted=false;phase="idle";ClearFlow();
+ }
+ void CheckControl(MemoryStream stream){
+  var state=new System.Collections.Generic.Dictionary<string,object>{{"runId","current"},{"phase","running"},{"busy",true}};
+  PhaseFrom(state);Work(true);
+  var before=stream.Length;
+  PhysicalInput("key");
+  PumpUntil(()=>pauseSent=="current");
+  if(!System.Text.Encoding.UTF8.GetString(stream.ToArray(),(int)before,(int)(stream.Length-before)).Contains("pause"))throw new Exception("keyboard did not pause");
+  state["phase"]="paused";state["busy"]=false;
+  PhaseFrom(state);Work(false);
+  if(UI<Button>("ContinueTask").Visibility!=Visibility.Visible||autoWaiting)throw new Exception("manual pause controls");
+  before=stream.Length;
+  LiveFinal("继续",0.9f);
+  if(!System.Text.Encoding.UTF8.GetString(stream.ToArray(),(int)before,(int)(stream.Length-before)).Contains("continue"))throw new Exception("voice resume");
+  state["runId"]="next";state["phase"]="running";state["busy"]=true;
+  PhaseFrom(state);Work(true);
+  before=stream.Length;
+  PhysicalInput("click");
+  state["runId"]="replacement";PhaseFrom(state);
+  w.Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.Background,new Action(()=>{}));
+  if(stream.Length!=before)throw new Exception("delayed input paused another task");
+  state["phase"]="idle";state["busy"]=false;PhaseFrom(state);Work(false);
+  Console.WriteLine("Keyboard pause, voice resume and stale input OK");
+ }
  public void CheckStops(){
   w=(Window)XamlReader.Parse(File.ReadAllText(root+"panel.xaml"));
   input=UI<TextBox>("Input");reply=UI<TextBox>("Reply");mic=UI<Button>("Voice");
   send=UI<Button>("Send");status=UI<TextBlock>("Status");body=UI<StackPanel>("Body");
   welcome=UI<Border>("Welcome");fresh=new MenuItem();voiceItem=new MenuItem();
-  var menu=new ContextMenu();SetupLocal(menu);SetupReplies();SetupConversation(menu);SetupModes(menu);
+  flowFile=Path.Combine(root,"voice-options.txt");info=new MenuItem();SetupTaskPanel();
+  var menu=new ContextMenu();SetupLocal(menu);SetupReplies();SetupFlow(menu);SetupConversation(menu);SetupModes(menu);
   var intentCheck=new MouseIntent();
   if(intentCheck.Observe(0x201,0,0,1,1)||intentCheck.Observe(0x200,1,1,0,10)||
      intentCheck.Observe(0x200,10,2,0,100)||intentCheck.Observe(0x200,300,2,1,120)||
@@ -112,7 +230,7 @@ partial class PanelApp {
    if(mouseHook==IntPtr.Zero)throw new Exception("mouse missing after approval");
    var ticket=key;
    LiveFinal("next",1);
-   if(input.Text!="next")throw new Exception("pending speech lost");
+   if(voiceQueue.Count!=1||voiceQueue.Peek()!="next")throw new Exception("pending speech lost");
    LiveFinal("\u505c",1);
    var lines=System.Text.Encoding.UTF8.GetString(stream.ToArray()).Trim().Split('\n');
    if(lines.Length!=2||!lines[1].Contains("takeover")||key!=ticket||!live)
@@ -135,6 +253,9 @@ partial class PanelApp {
    }
    if(Environment.GetEnvironmentVariable("SKYDIVE_TEST_MARKER")=="1")CheckMarker();
    guideWindow=IntPtr.Zero;
+   CheckTaskPanel(stream);
+   CheckFlow(stream);
+   CheckControl(stream);
    CheckCards(stream);
    if(Environment.GetEnvironmentVariable("SKYDIVE_TEST_MARKER")=="1")CheckMarker();
    guideWindow=new IntPtr(-2);

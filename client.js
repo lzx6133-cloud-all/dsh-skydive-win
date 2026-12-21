@@ -7,6 +7,8 @@ window.__ModuleLoader__.load({
     if(conn.isLoopback===false)return ()=>{}
     const abort=new AbortController()
     const client=crypto.randomUUID()
+    // 空闲不再用固定 2500ms 轮询：状态由主进程推送，轮询只在推送失联时兜底。
+    const IDLE_MS=4000,BUSY_MS=2500
     const selectedModel=()=>{
       try{
         const rows=Object.values(sessions.list.getSnapshot().byId).filter(r=>r.retainedBy?.mainView>0)
@@ -26,16 +28,28 @@ window.__ModuleLoader__.load({
       return result.value
     }
     // Only the window owning the panel answers a model request. No prompt crosses this boundary.
-    let polling=false
+    let polling=false,warmedAt=0,lastPush=0
+    // 推送：wait 的返回值里直接带 {panel,phase,error}，一次状态变化不再多打一轮 status。
+    let publish=()=>{}
+    function apply(info){
+      if(!info||info.panel===undefined)return
+      lastPush=Date.now()
+      publish(info)
+    }
     async function listen(){
       if(polling)return
       polling=true
       try{
         const model=selectedModel()
-        if(model)await call('panel',{op:'warm',model})
+        // 预热不占关键路径：30 秒内只发一次，且不 await，别挡住 wait 的挂起。
+        if(model!==undefined&&Date.now()-warmedAt>30000){
+          warmedAt=Date.now()
+          void call('panel',{op:'warm',model}).catch(()=>{})
+        }
         while(!abort.signal.aborted){
           const info=await call('panel',{op:'wait'})
           if(!info.active)break
+          apply(info)
           if(info.ticket){
             const model=selectedModel()
             await call('panel',{op:'selection',ticket:info.ticket,model,unavailable:model===undefined})
@@ -49,19 +63,29 @@ window.__ModuleLoader__.load({
       const button=React.useRef(null),menu=React.useRef(null)
       const [phase,setPhase]=React.useState('loading')
       const [error,setError]=React.useState(false)
+      const [taskPhase,setTaskPhase]=React.useState('idle')
+      const activity={connecting:'正在连接',checking:'重新观察',running:'正在执行',approval:'等待授权',question:'等待回答',paused:'已暂停',error:'执行异常'}[taskPhase]
       const phaseText={visible:'浮窗已显示',hidden:'浮窗已隐藏',off:'已退出',loading:'正在连接'}
       async function update(op){
         try{
           const res=await call('panel',{op})
-          setPhase(res.panel);setError(!!res.error);if(res.active)void listen()
+          apply(res);if(res.active)void listen()
         }catch{setError(true)}
       }
       React.useEffect(()=>{
-        const timer=setInterval(()=>update('status'),2500)
-
+        publish=info=>{setPhase(info.panel);setTaskPhase(info.phase);setError(!!info.error)}
+        return ()=>{publish=()=>{}}
+      },[])
+      React.useEffect(()=>{
+        const ms=taskPhase==='idle'?IDLE_MS:BUSY_MS
+        const timer=setInterval(()=>{
+          // 推送已经到了就跳过这一轮：执行期间基本不再发 status。
+          if(Date.now()-lastPush<ms)return
+          update('status')
+        },ms)
         update('status')
         return ()=>clearInterval(timer)
-      },[])
+      },[taskPhase])
       const toggle=e=>{
         e.preventDefault();e.stopPropagation()
         const el=menu.current,rect=button.current.getBoundingClientRect()
@@ -88,10 +112,11 @@ window.__ModuleLoader__.load({
           .sky-menu{position:fixed;inset:auto;margin:0;padding:5px;box-sizing:border-box;width:196px;max-width:96vw;border-radius:14px;border:1px solid #8883;background:var(--dsw-specific-sidebar-fill,Canvas);color:var(--dsw-alias-label-primary,CanvasText);box-shadow:0 6px 24px #0002;backdrop-filter:blur(24px)}
           .sky-title{padding:6px 9px 9px;display:flex;align-items:center;justify-content:space-between;font-size:13px;font-weight:600;border-bottom:1px solid #8883;margin-bottom:4px}
         `),
-        h('button',{ref:button,type:'button',className:'sky-icon',title:'电脑助手 · '+phaseText[phase],'aria-label':'电脑助手','aria-haspopup':'menu',onClick:e=>phase==='visible'?toggle(e):update('show'),onContextMenu:toggle},
-          h('img',{width:28,height:28,draggable:false,alt:'',src:logo,style:{opacity:phase==='off'?.55:1}})),
+        h('button',{ref:button,type:'button',className:'sky-icon',title:'电脑助手 · '+(activity||phaseText[phase]),'aria-label':'电脑助手','aria-haspopup':'menu',onClick:e=>phase==='visible'?toggle(e):update('show'),onContextMenu:toggle},
+          h('img',{width:28,height:28,draggable:false,alt:'',src:logo,style:{opacity:phase==='off'?.55:1}}),
+          activity&&h('span',{'aria-hidden':true,style:{position:'absolute',bottom:2,right:2,width:8,height:8,borderRadius:'50%',border:'1px solid Canvas',background:taskPhase==='running'?'#24a374':taskPhase==='error'?'#db453b':'#e69723'}})),
         h('div',{ref:menu,popover:'auto',className:'sky-menu','aria-label':'电脑助手菜单'},
-          h('div',{className:'sky-title'},'电脑助手',h('span',{style:{opacity:.65,fontWeight:400,fontSize:11}},error?'连接中断':phaseText[phase])),
+          h('div',{className:'sky-title'},'电脑助手',h('span',{style:{opacity:.65,fontWeight:400,fontSize:11}},error?'连接中断':activity||phaseText[phase])),
           phase==='off'?item('show','打开浮窗','M12 4v16M4 12h16'):phase==='hidden'?item('show','显示浮窗','M2 12Q12 -3 22 12Q12 27 2 12Z M15 12a3 3 0 1 1 -6 0a3 3 0 1 1 6 0'):item('hide','隐藏浮窗','M4 12h16'),
           phase!=='off'&&item('exit','退出电脑助手','M12 2v10 M6 5a9 9 0 1 0 12 0')))
     }

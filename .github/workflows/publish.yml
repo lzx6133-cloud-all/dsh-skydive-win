@@ -44,6 +44,11 @@ jobs:
             node --check $f
           }
 
+      - name: Regression tests
+        shell: pwsh
+        run: |
+          node --test test/protocol.mjs test/modes.mjs test/instant.mjs test/prewarm.mjs
+
       - name: Check whether this version is already published
         id: exists
         shell: pwsh

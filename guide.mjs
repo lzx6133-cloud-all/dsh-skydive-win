@@ -1,5 +1,18 @@
 import {randomUUID} from 'node:crypto'
 
+// Only highlight a unique, visible, exactly named control. Never click it.
+export function exactControl(request){
+ const {text,labels,note}=request
+ if(note||typeof text!=='string'||!Array.isArray(labels)||labels.length>120||labels.some(x=>typeof x!=='string'||x.length>90))return
+ const match=/^(?:请)?(?:点击|单击|选择|找到|定位|点一下|click |find )(.{1,90})$/i.exec(text.trim())
+ if(!match)return
+ const name=match[1].trim()
+ if(!name||/然后|接着|并且|[，。；;]/.test(name))return
+ const index=labels.findIndex(x=>x.trim()===name)
+ if(index<0||labels.some((x,i)=>i!==index&&x.trim()===name))return
+ return {index,hint:'已定位，请手动点击'}
+}
+
 // Direct generation only. No agent, tool definitions, action parser or model-supplied coordinates.
 export async function chooseControl(llm,route,request,signal){
  signal.throwIfAborted()

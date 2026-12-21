@@ -23,14 +23,17 @@ from queue import Queue, Empty
 os.environ['HF_HUB_OFFLINE'] = '1'
 os.environ.pop('SD_ENABLE_ASIO', None)
 
-bundle = Path(__file__).resolve().parent / 'voice'
+bundle = Path(os.environ.get('SKYDIVE_VOICE') or (Path(__file__).resolve().parent / 'voice'))
 if not (bundle / 'runtime' / 'python.exe').is_file():
     sys.path.insert(0, str(Path.home() / '.dsh' / 'skydive-private' / 'asr-deps'))
 
 RATE = 16000
 MAX_UTTERANCE = RATE * 13
 SILENCE_MS = 520
-PARTIAL_MS = 550
+PARTIAL_MS = 150
+VAD_MIN_SILENCE = float(os.environ.get('SKYDIVE_VAD_MIN_SILENCE', '0.21'))
+VAD_MAX_SPEECH = float(os.environ.get('SKYDIVE_VAD_MAX_SPEECH', '9.0'))
+VAD_MIN_SPEECH = float(os.environ.get('SKYDIVE_VAD_MIN_SPEECH', '0.20'))
 
 # Terms the local models get wrong most often. voice-hotwords.txt adds more.
 BUILTIN_HOTWORDS = [
@@ -185,8 +188,9 @@ class SileroVad:
         cfg = sherpa_onnx.VadModelConfig()
         cfg.silero_vad.model = str(bundle / 'silero_vad.onnx')
         cfg.silero_vad.threshold = 0.5
-        cfg.silero_vad.min_silence_duration = 0.35
-        cfg.silero_vad.min_speech_duration = 0.20
+        cfg.silero_vad.min_silence_duration = VAD_MIN_SILENCE
+        cfg.silero_vad.max_speech_duration = VAD_MAX_SPEECH
+        cfg.silero_vad.min_speech_duration = VAD_MIN_SPEECH
         cfg.sample_rate = RATE
         self.vad = sherpa_onnx.VoiceActivityDetector(cfg, buffer_size_in_seconds=30)
         from collections import deque
@@ -271,8 +275,17 @@ def rms_vad(audio, frame_ms=20, min_speech_ms=200, max_gap_ms=300):
     return [(a, b) for a, b in merged]
 
 
+def resample_audio(data, rate):
+    """Resample to RATE. Linear for now; the accuracy harness measures aliasing."""
+    import numpy as np
+    if rate == RATE or len(data) == 0:
+        return np.asarray(data, dtype='float32')
+    idx = np.linspace(0, len(data) - 1, int(len(data) * RATE / rate))
+    return np.interp(idx, np.arange(len(data)), data).astype('float32')
+
+
 class Preview:
-    """One in-flight hypothesis; text only ever grows (stable prefix)."""
+    """Keep one preview in flight and coalesce input on slow machines."""
 
     def __init__(self, decode):
         from concurrent.futures import ThreadPoolExecutor
@@ -308,9 +321,9 @@ class Preview:
                 return
         if len(text) < len(self.shown):
             return
-        if text != self.shown:
-            self.shown = text
-            emit('partial', text=text, stable=True)
+        stable = text == self.shown
+        self.shown = text
+        emit('partial', text=text, stable=stable)
 
     def close(self):
         self.closed = True
@@ -338,7 +351,7 @@ class SenseBackend:
         if not text:
             return 0.0
         value = 0.82
-        if len(text) <= 3:
+        if len(text) <= 3 and text not in ('回桌面', '截图', '截屏', '下一步', '关闭', '继续', '复制', '粘贴', '放大', '缩小'):
             value -= 0.12
         if re.search(r'(.)\1{3,}', text):
             value -= 0.25
@@ -449,7 +462,7 @@ class Reader:
     def __init__(self, stream, stop):
         self.stream = stream
         self.stop = stop
-        self.queue = Queue(maxsize=320)
+        self.queue = Queue(maxsize=48)
         self.overflow = False
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
@@ -457,15 +470,15 @@ class Reader:
     def run(self):
         while not self.stop.is_set():
             try:
-                block, overflow = self.stream.read(1600)
+                block, overflow = self.stream.read(480)
             except Exception:
                 return
             if overflow:
                 self.overflow = True
             try:
-                self.queue.put(block[:, 0], timeout=.5)
+                self.queue.put_nowait(block[:, 0])
             except Exception:
-                pass
+                self.overflow = True
 
     def next(self):
         try:
@@ -487,6 +500,10 @@ def stream_mode(backend, stop, flush, tickets=None):
         clock = 0.0
         heartbeat = 2000.0
         while not stop.is_set():
+            if reader.overflow:
+                reader.overflow = False
+                flush.set()
+                emit('gap')
             if flush.is_set():
                 flush.clear()
                 ticket = None
@@ -516,8 +533,10 @@ def stream_mode(backend, stop, flush, tickets=None):
                 heartbeat = clock + 2000
             audio = vad.feed(block)
             if audio is None:
+                if clock - last < PARTIAL_MS:
+                    continue
                 current = vad.progress()
-                if current is not None and clock - last >= PARTIAL_MS:
+                if current is not None:
                     last = clock
                     part.update(current)
                 continue
@@ -525,9 +544,11 @@ def stream_mode(backend, stop, flush, tickets=None):
             part.close()
             part = Preview(backend.decode)
             if audio.size < RATE // 5:
+                emit('empty_segment')
                 continue
             text, score = backend.decode(audio)
             if not text:
+                emit('empty_segment')
                 continue
             emit('final', text=text, score=score, ms=int(audio.size / 16))
     emit('state', listening=False)
@@ -604,7 +625,7 @@ def worker():
             flush.clear()
 
 
-def transcribe_file(path):
+def transcribe_file(path, backend=None, notes=None):
     import numpy as np, wave
     with wave.open(path, 'rb') as handle:
         frames = handle.readframes(handle.getnframes())
@@ -614,15 +635,27 @@ def transcribe_file(path):
     if channels > 1:
         data = data.reshape(-1, channels).mean(axis=1)
     if rate != RATE:
-        idx = np.linspace(0, len(data) - 1, int(len(data) * RATE / rate))
-        data = np.interp(idx, np.arange(len(data)), data).astype('float32')
-    backend, notes = load_backend()
+        data = resample_audio(data, rate)
+    if backend is None:
+        backend, notes = load_backend()
     text, score = backend.decode(data)
-    print(json.dumps(dict(kind='file', backend=backend.kind, text=text, score=score, notes=notes), ensure_ascii=True))
+    return dict(kind='file', backend=backend.kind, text=text, score=score, notes=notes or [])
+
+
+def transcribe_files(paths):
+    """Decode several files with one model load; one JSON object per line."""
+    backend = None
+    notes = []
+    for path in paths:
+        if backend is None:
+            backend, notes = load_backend()
+        result = transcribe_file(path, backend, notes)
+        result['path'] = path
+        print(json.dumps(result, ensure_ascii=True), flush=True)
 
 
 if __name__ == '__main__':
     if len(sys.argv) > 1 and sys.argv[1] == '--file':
-        transcribe_file(sys.argv[2])
+        transcribe_files(sys.argv[2:])
     else:
         worker()

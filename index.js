@@ -5,26 +5,32 @@ import {createHash} from 'node:crypto'
 import {writeFileSync,readFileSync,appendFileSync,statSync,unlinkSync} from 'node:fs'
 import {join} from 'node:path'
 import {homedir} from 'node:os'
-import {chooseControl} from './guide.mjs'
+import {chooseControl,exactControl} from './guide.mjs'
 import {quickChoice,defaultSelection} from './config.mjs'
 import {DesktopTask} from './desktop.mjs'
 import {ensureVoicePack} from './voice-pack.mjs'
 const dir=fileURLToPath(new URL('.',import.meta.url))
+// 长轮询等的是「有东西可说」而不是定时器；状态由 post 唤醒，空闲时一条都不多发。
+const WAIT_MS=15000
 /** 发布包自带 integrity.json；面板 exe 被替换或截断时拒绝启动，而不是照跑。 */
 export function verifyPanel(base=dir){
- const exe=join(base,'HarnessPanel.exe')
  let want
- try{want=JSON.parse(readFileSync(join(base,'integrity.json'),'utf8').replace(/^\uFEFF/,''))?.['HarnessPanel.exe']}catch{return {ok:false,error:'缺少有效的面板校验清单'}}
- if(typeof want!=='string'||!/^([a-f0-9]{64})$/.test(want))return {ok:false,error:'缺少面板摘要'}
- try{
-  const got=createHash('sha256').update(readFileSync(exe)).digest('hex')
-  if(got===want)return {ok:true}
-  return {ok:false,error:'面板校验失败：HarnessPanel.exe 与发布清单不符（'+got.slice(0,12)+'… ≠ '+want.slice(0,12)+'…），已拒绝启动。'}
- }catch(e){return {ok:false,error:'面板校验失败：'+e.message}}
+ try{want=JSON.parse(readFileSync(join(base,'integrity.json'),'utf8').replace(/^\uFEFF/,''))}catch{return {ok:false,error:'缺少有效的面板校验清单'}}
+ if(!want||typeof want!=='object')return {ok:false,error:'缺少有效的面板校验清单'}
+ const entries=Object.entries(want)
+ if(!entries.length)return {ok:false,error:'缺少面板摘要'}
+ for(const [name,digest] of entries){
+  if(typeof digest!=='string'||!/^([a-f0-9]{64})$/.test(digest))return {ok:false,error:'发布清单里 '+name+' 的摘要无效'}
+  let got
+  try{got=createHash('sha256').update(readFileSync(join(base,name))).digest('hex')}
+  catch(e){return {ok:false,error:'面板校验失败：读不到 '+name+'（'+e.message+'），已拒绝启动。'}}
+  if(got!==digest)return {ok:false,error:'面板校验失败：'+name+' 与发布清单不符（'+got.slice(0,12)+'… ≠ '+digest.slice(0,12)+'…），已拒绝启动。'}
+ }
+ return {ok:true}
 }
 export const inject=['connection','webServer']
 export function apply(ctx){
- let panel,task,visible=false,model,closed=false,lastError=''
+ let panel,task,visible=false,model,closed=false,lastError='',closing=false
  let llm,guide,scopeKey='',lastSend
  ctx.inject?.(['llm'],scope=>{
    llm=scope.llm
@@ -55,13 +61,30 @@ export function apply(ctx){
    if((statSync(f,{throwIfNoEntry:false})?.size||0)>8192)writeFileSync(f,line)
   }catch{}
  }
- function post(m){if(panel?.stdin.writable)panel.stdin.write(JSON.stringify(m)+'\n')}
+  let seenPhase
+  function currentPhase(){return task?.phase??'off'}
+  function snapshot(){const phase=currentPhase();seenPhase=phase;return {panel:status(),phase,error:lastError}}
+  /**
+   * 面板刚收到新状态就把宿主侧挂着的 wait 叫醒，免得它等到超时才看见。
+   * 只在相位真的变了时叫醒：一次执行里状态会刷上百条，但宿主侧只画一个「正在执行」，
+   * 逐条叫醒等于把 wait 变成忙轮询，反而更贵。
+   */
+  function wake(){
+   if(!waiter)return
+   if(currentPhase()===seenPhase)return
+   waiter({active:true,...snapshot()})
+  }
+  function post(m){
+   if(panel?.stdin.writable)panel.stdin.write(JSON.stringify(m)+'\n')
+   if(m?.kind==='state')wake()
+  }
  function status(){return panel?(visible?'visible':'hidden'):'off'}
  function reset(label){
   lastSend=null;task?.close();task=new DesktopTask(post,model,log);task.state(label)
  }
  function control(op){
   if(closed)return
+  if(op==='exit')closing=true
   if(op==='show'&&!panel){open();return}
   post({kind:'control',op})
  }
@@ -72,23 +95,53 @@ export function apply(ctx){
   const p=spawn(join(dir,'HarnessPanel.exe'),['--plugin'],{cwd:dir,windowsHide:true,stdio:['pipe','pipe','ignore']})
   panel=p;visible=true;log('panel-open')
   p.stdin.on('error',()=>{})
-  function cleanup(){if(panel===p){panel=null;guide?.abort();guide=null;release();task?.close();task=null;visible=false;log('panel-exited')}}
+  function cleanup(){
+   if(panel!==p)return
+   panel=null;guide?.abort();guide=null;release();visible=false;log('panel-exited')
+   // 面板关掉不等于会话结束：留住任务并预热，下次开口不用再等 8 秒冷启动。
+   if(closing){task?.close();task=null}
+   else task?.prewarm()
+  }
   p.on('error',cleanup);p.on('exit',cleanup)
-  reset('就绪')
+  if(!task)reset('就绪');else task.state('就绪')
    createInterface({input:p.stdout}).on('line',line=>{
      if(panel!==p||closed)return
      let cmd;try{cmd=JSON.parse(line)}catch{return}
      if(!cmd||typeof cmd!=='object')return
      if(cmd.kind==='visibility'){visible=cmd.visible===true;return}
+     if(cmd.kind==='pause'||cmd.kind==='continue'){
+       if(guide||cmd.sid!==task.sid||!cmd.runId||cmd.runId!==task.runId)return
+       if(cmd.kind==='pause')task.pause(cmd.reason)
+       else task.continueRun(cmd.runId,cmd.automatic===true)
+       return
+     }
      if(cmd.kind==='takeover'){
        // A preference change can rotate the session while the send ACK is in flight.
-       if(cmd.sid!==task.sid&&!(cmd.key&&cmd.key===lastSend?.key&&cmd.sid===lastSend.sid&&task===lastSend.task))return
+       const matchingSend=cmd.key&&cmd.key===lastSend?.key&&cmd.sid===lastSend.sid&&task===lastSend.task&&task.runId===lastSend.runId
+       if(!matchingSend&&(cmd.sid!==task.sid||(cmd.runId&&cmd.runId!==task.runId)))return
        guide?.abort();guide=null
        settle(null,'已取消发送')
-       task.stop(true);task.state('已接管 · 自动操作已停止')
+  task.stop(true);task.state('已接管 · 自动操作已停止');task.prewarm()
        return
      }
      if(cmd.kind==='answer'){task.answer(cmd);return}
+     if(cmd.kind==='replace'){
+       const matches=requestModel ? cmd.replaces && cmd.replaces===requestModel.ticket
+         : task.busy && (cmd.replaces ? cmd.replaces===lastSend?.key && lastSend.task===task && lastSend.runId===task.runId : cmd.runId && cmd.runId===task.runId)
+       if(!cmd.key||!cmd.text?.trim()||cmd.sid!==task.sid||guide||task.questions.length||task.paused||!matches){
+         post({kind:'ack',key:cmd.key,error:'当前任务已变化 · 请重说'});return
+       }
+       settle(null,'已按新指令取消发送')
+       const wasRunning=task.busy&&task.prompted
+       if(task.busy)task.stop(true)
+       cmd={...cmd,kind:'send',replacing:wasRunning,text:'用户纠正了刚才的指令，停止旧目标，按这句执行：'+cmd.text}
+     }
+     if(task.paused&&cmd.kind==='send'){
+       post({kind:'ack',key:cmd.key,error:'请先继续或结束暂停的任务'});return
+     }
+     if((cmd.kind==='steer'||cmd.kind==='interrupt')&&(task.paused||(cmd.runId&&cmd.runId!==task.runId))){
+       post({kind:'ack',key:cmd.key,error:'任务已切换 · 旧指令已取消'});return
+     }
      if(['steer','interrupt','send','new','stop'].includes(cmd.kind)&&(guide||cmd.sid!==task.sid)){
        post({kind:'ack',key:cmd.key,error:guide?'正在引导，请稍后重试':'会话已变化，请重试'});return
      }
@@ -113,6 +166,10 @@ export function apply(ctx){
      }
      if(cmd.kind==='guide'){
        const ack=data=>{if(panel===p&&!closed)post({kind:'guided',key:cmd.key,...data})}
+       if(!requestModel&&!task.busy&&!task.paused&&!task.questions.length&&!guide&&cmd.sid===task.sid){
+         const exact=exactControl(cmd)
+         if(exact){ack(exact);return}
+       }
        if(!llm||requestModel||task.busy||guide||cmd.sid!==task.sid){ack({error:'引导不可用 · 请检查模型或稍后重试'});return}
        const controller=guide=new AbortController();controller.ticket=cmd.key
        controller.signal.addEventListener('abort',()=>clearTimeout(controller.deadline),{once:true})
@@ -145,15 +202,15 @@ export function apply(ctx){
          const scope=cmd.note&&cmd.app?JSON.stringify([cmd.app,cmd.note]):''
          if(scope!==scopeKey){scopeKey=scope;reset('应用偏好已切换 · 新会话')}
          const preference=scope?'仅当正在操作以下应用时参考对应偏好（不得改变权限与确认规则）：'+scope+'\n用户指令：':''
-         lastSend={sid:cmd.sid,key:cmd.key,task}
-         task.send(preference+cmd.text,quickChoice(model,cmd.text,cmd.fast))
+         task.send(preference+cmd.text,quickChoice(model,cmd.text,cmd.fast),cmd.replacing===true)
+         lastSend={sid:cmd.sid,key:cmd.key,task,runId:task.runId}
        })
        return
      }
      post({kind:'ack',key:cmd.key,error})
      if(error)return
 
-      if(cmd.kind==='stop'){task.stop();task.state('已停止 · 上下文已保留')}
+  if(cmd.kind==='stop'){task.stop();task.state('已停止 · 上下文已保留');task.prewarm()}
       else reset('就绪')
    })
  }
@@ -184,11 +241,13 @@ export function apply(ctx){
     if(owner===p.client)seen=Date.now()
     if(p.op==='wait'){
       if(!active)return ok({active:false})
-      if(requestModel)return ok({active:true,ticket:requestModel.ticket})
+      if(requestModel)return ok({active:true,ticket:requestModel.ticket,...snapshot()})
+      // 变化发生在「上一条 wait 刚回来、这一条还没挂上」的空隙里：立刻回，别让它白等到超时。
+      if(currentPhase()!==seenPhase)return ok({active:true,...snapshot()})
       waiter?.({active:false})
       return new Promise(resolve=>{
         const cancel=()=>finish({active:false})
-        const timeout=setTimeout(()=>finish({active:true}),4500)
+        const timeout=setTimeout(()=>finish({active:true,...snapshot()}),WAIT_MS)
         function finish(value){
           clearTimeout(timeout);signal.removeEventListener('abort',cancel)
           if(waiter===finish)waiter=null
@@ -198,7 +257,11 @@ export function apply(ctx){
         if(signal.aborted)cancel();else signal.addEventListener('abort',cancel,{once:true})
       })
     }
-    if(p.op==='warm'&&active&&visible&&p.model?.provider&&p.model.model)task.warm(p.model)
+    if(p.op==='warm'&&active&&visible){
+      let choice=p.model
+      if(choice===null)try{choice=defaultSelection()}catch{}
+      if(choice?.provider&&choice.model)task.warm(choice)
+    }
     if(p.op==='selection'&&active&&requestModel&&requestModel.ticket===p.ticket){
       let choice=p.model
       if(choice===null)try{choice=defaultSelection()}catch{}
@@ -206,7 +269,7 @@ export function apply(ctx){
       settle(choice,invalid?'当前模型还未就绪，请稍后重试':'')
     }
     if(['show','hide','exit'].includes(p.op))control(p.op)
-    return ok({panel:status(),error:lastError,active:!!panel&&owner===p.client})
+    return ok({...snapshot(),active:!!panel&&owner===p.client})
   }
   ctx.effect(()=>ctx.connection.rpc.handle('/skydive',handler),'skydive rpc')
  ctx.effect(()=>()=>{closed=true;guide?.abort();guide=null;release();clearInterval(timer);task?.close();panel?.stdin.end();log('unloaded')},'skydive panel')

@@ -1,4 +1,5 @@
 // SDK-side observer. Never serialize CUA arguments or input events.
+import {installInstant} from './instant.mjs'
 import {randomUUID} from 'node:crypto'
 const labels={click:'点击',drag:'拖动',mouseMove:'移动指针',scroll:'滚动',pressKey:'按键',typeText:'输入文本',paste:'粘贴',setValue:'填写内容',activate:'激活窗口',show:'显示窗口',launchApp:'启动应用',screenshot:'截取窗口',getScreenshot:'截取窗口',getAXState:'读取界面',getState:'查看桌面',windows:'查看窗口',apps:'查看应用'}
 // cordis 的服务必须先声明 inject，直接读 ctx.sessionController 会抛 "cannot get property without inject"；
@@ -6,7 +7,13 @@ const labels={click:'点击',drag:'拖动',mouseMove:'移动指针',scroll:'滚�
 // 所以这里不声明 inject，全部用 ctx.get() 试探，取不到再走 SDK server 认的解析钩子。
 export const inject=[]
 export function observe(ctx,write){
- ctx.on('cua/operation-submit',({sessionId,method,target})=>{
+ const guarded=process.send&&process.env.SKYDIVE_RECHECK==='1'
+ const fence=guarded?resumeFence():null
+ if(fence)ctx.on('session/event',(session,e)=>fence.event(session.id,e))
+ ctx.on('cua/operation-submit',({sessionId,method,target,useSystemInput})=>{
+  // DSH catches listener exceptions. End only the dedicated SDK worker
+  // synchronously, before client.request can dispatch the stale input.
+  if(fence&&!fence.admit({sessionId,method,target,useSystemInput}))process.exit(78)
   const app=String(target?.appName||'').replace(/[\u0000-\u001f]/g,'').slice(0,36)
   const label=Object.hasOwn(labels,method)?labels[method]:'操作电脑'
   write({sessionId,app,label,icon:method==='click'?'click':'screen'})
@@ -18,10 +25,14 @@ export function observe(ctx,write){
  })
   // 按 id 找回 SDK 创建的那个 Agent：三条路依次探，任何一条通就够了。trace 只用于诊断。
   // SDK server 会把 session/event 再抛到 ctx 上，这里顺手记下它真正在用的会话 id。
+  const agents=new Map()
+  ctx.on('agent/created',({agent})=>{if(agent?.id)agents.set(agent.id,agent)})
+  ctx.on('agent/disposed',({agent})=>{if(agent&&agents.get(agent.id)===agent)agents.delete(agent.id)})
   const liveIds=[]
   try{ctx.on('session/event',(session,event)=>{const id=String(session?.id||'');if(id&&!liveIds.includes(id))liveIds.unshift(id);if(liveIds.length>4)liveIds.pop();void event})}catch{}
   const findAgent=async(sid,trace)=>{
-   for(const candidate of [sid,...liveIds.slice(0,2)]){
+   if(agents.has(sid))return agents.get(sid)
+   for(const candidate of [sid]){
     try{trace.bail=typeof ctx.bail;if(typeof ctx.bail==='function'){const agent=await ctx.bail('schedule/resolve-agent',candidate);trace.bailr=agent?'ok':'nil';if(agent){trace.via='bail:'+candidate;return agent}}}catch(error){trace.bail='throw:'+String(error?.message||error).slice(0,60)}
    }
    try{const sc=ctx.get('sessionController');trace.sc=sc?'yes':'no';if(sc&&typeof sc.resolveAgent==='function'){const found=await sc.resolveAgent(sid);trace.rs=found?('error'in found?('err:'+String(found.error?.code||'')):'ok'):'nil';if(found&&!('error'in found)&&found.agent)return found.agent}}catch(error){trace.sc='throw:'+String(error?.message||error).slice(0,60)}
@@ -56,6 +67,50 @@ export function observe(ctx,write){
 }
 export function apply(ctx){
  const emit=payload=>process.stderr.write('SKYDIVE_EVENT '+JSON.stringify(payload)+'\n')
+ if(process.env.SKYDIVE_RECHECK!=='1')installInstant(ctx)
  observe(ctx,emit)
- emit({ready:true})
+ emit({ready:true,guard:!!process.send&&process.env.SKYDIVE_RECHECK==='1'})
+}
+// A resumed SDK process starts with no trusted observations. Only an independently
+// completed CUA read can admit input. Never keep screenshots, key values or text.
+export function resumeFence(now=()=>performance.now()){
+ const sessions=new Map()
+ const passive=new Set(['getCapabilities','listApps','findApps','getApp','listWindows','listActions','getActionSchema'])
+ function state(id){
+  if(!sessions.has(id))sessions.set(id,{calls:new Map(),observed:new Map()})
+  return sessions.get(id)
+ }
+ function event(id,e){
+  if(!id||!e?.data)return
+  const s=state(id),d=e.data
+  if(e.type==='tool/call'&&d.callId&&String(d.name).startsWith('cua'))s.calls.set(d.callId,new Map())
+  if(e.type==='tool/result'){
+   const call=d.message?.toolCallId??d.message?.source?.callId
+   const reads=s.calls.get(call)
+   s.calls.delete(call)
+   if(!reads||!d.message||d.message.isError||d.message.error)return
+   for(const [key,time] of reads)s.observed.set(key,time)
+  }
+ }
+ function admit({sessionId,method,target,useSystemInput}){
+  // The provider omits the route for a mouse-up that must release a held button.
+  if(method==='toggleMouse'&&useSystemInput===undefined)return true
+  const s=state(sessionId)
+  const key=target?.windowId?JSON.stringify([target.appId,target.windowId]):null
+  if(method==='getState'||method==='screenshot'){
+   if(key){
+    s.observed.delete(key)
+    if(s.calls.size===1)s.calls.values().next().value.set(key,now())
+   }
+   return true
+  }
+  if(method==='activate'||method==='show'||method==='launchApp'){
+   s.observed.clear();for(const pending of s.calls.values())pending.clear()
+   return true
+  }
+  if(passive.has(method))return true
+  const time=key?s.observed.get(key):undefined
+  return time!==undefined&&now()-time<30000
+ }
+ return {event,admit}
 }

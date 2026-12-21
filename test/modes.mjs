@@ -1,7 +1,7 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {quickChoice} from '../config.mjs'
-import {chooseControl} from '../guide.mjs'
+import {chooseControl,exactControl} from '../guide.mjs'
 import {PassThrough} from 'node:stream'
 import {EventEmitter} from 'node:events'
 import {mkdtempSync,mkdirSync,writeFileSync,rmSync} from 'node:fs'
@@ -34,6 +34,12 @@ function llm(raw){
    yield {type:'text-delta',text:raw}
  }}}}
 }
+test('exact guide avoids remote calls only for a unique unambiguous label',()=>{
+ const request={text:'点击文件',labels:['设置','文件']}
+ assert.equal(exactControl(request).index,1)
+ for(const change of [{text:'点击文件然后发送'},{text:'文件'},{note:'always ask'},{labels:['文件',' 文件 ']},{labels:[null]}])
+  assert.equal(exactControl({...request,...change}),undefined)
+})
 test('guide accepts only a known index and never uses model coordinates or tools',async()=>{
  const ask=raw=>chooseControl(llm(raw),route,request,new AbortController().signal)
  assert.deepEqual(await ask('{"id":2,"hint":"点击文件","x":8,"action":"click"}'),{index:1,hint:'点击文件'})
@@ -74,6 +80,14 @@ test('guide IPC uses the host model without starting an agent, ignores cancelled
   send('cancel-guide','c')
   panel.stdout.write(JSON.stringify({kind:'steer',sid:'expired',key:'old'})+'\n')
   assert.match(events.at(-1).error,/会话/)
+  send('send','old')
+  const correct=(key,replaces)=>panel.stdout.write(JSON.stringify({...request,kind:'replace',key,sid,replaces})+'\n')
+  correct('bad','expired')
+  assert.ok(events.some(e=>e.key==='bad'&&e.error))
+  correct('new','old')
+  assert.ok(events.some(e=>e.key==='old'&&e.error))
+  assert.equal((await call('wait')).ticket,'new')
+  send('takeover','new')
   send('send','pending')
   send('takeover','pending')
   await call('selection',{ticket:'pending',model:route})

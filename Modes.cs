@@ -24,14 +24,14 @@ partial class PanelApp {
  }
  void SetupModes(ContextMenu menu){
   menu.Items.Add(new Separator());
-  mouseMode=new MenuItem{Header="鼠标接管 · 移动或点击时停止任务",IsCheckable=true};
+  mouseMode=new MenuItem{Header="智能接管 · 鼠标或键盘输入时暂停",IsCheckable=true};
   fastMode=new MenuItem{Header="简单指令优先快速模型",IsCheckable=true,ToolTip="仅选择当前服务商已配置的 Flash、Mini、Lite 或 Turbo 模型"};
   guideMenu=new MenuItem{Header="只读引导 · 选择窗口"};
   noteMenu=new MenuItem{Header="应用偏好 · 选择并编辑"};
   foreach(var item in new[]{mouseMode,fastMode,guideMenu,noteMenu})menu.Items.Add(item);
-  mouseMode.Click+=(o,e)=>Layout();
+  SetupControl(menu);
   menu.Opened+=(o,e)=>{
-   bool idle=!WantsStream&&!Pending()&&key==""&&token==""&&!Dictating()&&!continuous;
+   bool idle=!paused&&!WantsStream&&!Pending()&&key==""&&token==""&&!Dictating()&&!continuous;
    guideMenu.IsEnabled=noteMenu.IsEnabled=idle;
    if(!idle)return;
    guideMenu.Items.Clear();noteMenu.Items.Clear();
@@ -229,13 +229,98 @@ partial class PanelApp {
    int x=Marshal.ReadInt32(data),y=Marshal.ReadInt32(data,4);
    Bounds r;
    bool panel=w.IsVisible&&GetWindowRect(new WindowInteropHelper(w).Handle,out r)&&x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom;
-   if(!panel&&intent.Observe(msg.ToInt32(),x,y,unchecked((uint)Marshal.ReadInt32(data,12)),unchecked((uint)Marshal.ReadInt32(data,16)))){
-    mousePending=true;var sample=intent;
-    w.Dispatcher.BeginInvoke(DispatcherPriority.Send,new Action(()=>{
-     if(sample==intent&&!closing&&Pending()&&token=="")TakeOver();
-    }));
-   }
+   uint flags=unchecked((uint)Marshal.ReadInt32(data,12));
+   int type=msg.ToInt32();
+   if((flags&3)==0&&(autoWaiting||pauseSent!=""))PhysicalInput(type==0x200?"move":"click");
+   else if(!panel&&intent.Observe(type,x,y,flags,unchecked((uint)Marshal.ReadInt32(data,16))))PhysicalInput(type==0x200?"move":"click");
   }
   return CallNextHookEx(IntPtr.Zero,code,msg,data);
+ }
+}
+
+partial class PanelApp {
+ string runId="",phase="idle",pauseSent="";
+ long revision;
+ bool paused,autoWaiting;
+ MenuItem autoMode;
+ readonly DispatcherTimer quietTimer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(150)};
+ readonly Stopwatch quiet=new Stopwatch();
+ IntPtr quietWindow;
+ [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+ [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+ void SetupControl(ContextMenu menu){
+  autoMode=new MenuItem{Header="仅鼠标移动后 · 静止 1.5 秒自动继续",IsCheckable=true,IsEnabled=false};
+  menu.Items.Add(autoMode);
+  mouseMode.Click+=(o,e)=>{autoMode.IsEnabled=mouseMode.IsChecked;if(!mouseMode.IsChecked){autoMode.IsChecked=false;CancelQuiet();}Layout();};
+  autoMode.Click+=(o,e)=>{if(!autoMode.IsChecked)CancelQuiet();};
+  UI<Button>("ContinueTask").Click+=(o,e)=>ContinueTask(false);
+  quietTimer.Tick+=(o,e)=>{
+   if(!paused||!w.IsVisible||w.IsActive||GetForegroundWindow()!=quietWindow||quietWindow==IntPtr.Zero||mouseHook==IntPtr.Zero||escapeHook==IntPtr.Zero){
+    CancelQuiet();return;
+   }
+   if(quiet.ElapsedMilliseconds<1500)return;
+   if(quiet.ElapsedMilliseconds>3000){CancelQuiet();return;}
+   foreach(var keyCode in new[]{1,2,4,5,6,16,17,18,91,92})if(GetAsyncKeyState(keyCode)<0){CancelQuiet();return;}
+   ContinueTask(true);
+  };
+  Microsoft.Win32.SystemEvents.DisplaySettingsChanged+=ScreenChanged;
+  w.Closed+=(o,e)=>{Microsoft.Win32.SystemEvents.DisplaySettingsChanged-=ScreenChanged;quietTimer.Stop();};
+ }
+ void ScreenChanged(object sender,EventArgs args){
+  w.Dispatcher.BeginInvoke(DispatcherPriority.Send,new Action(()=>{
+   if(closing)return;
+   CloseRing();CancelQuiet();
+   if(busy&&token=="")PauseTask("display");else if(!Guiding&&key!=""&&action=="send")TakeOver();
+  }));
+ }
+ void CancelQuiet(){
+  if(!autoWaiting)return;
+  autoWaiting=false;quietTimer.Stop();quiet.Reset();
+  if(paused&&!closing)State("已暂停 · 等待继续");
+  if(!closing)Layout();
+ }
+ void PhaseFrom(object m){
+  var next=S(m,"runId");
+  if(next!=runId){pauseSent="";CancelQuiet();}
+  runId=next;phase=S(m,"phase");paused=phase=="paused";
+  if(!paused){if(!true.Equals(Get(m,"busy"))||phase=="approval"||phase=="question")pauseSent="";CancelQuiet();return;}
+  if(pauseSent==runId&&true.Equals(Get(m,"autoAllowed"))&&autoMode!=null&&autoMode.IsChecked&&mouseMode.IsChecked&&w.IsVisible&&!w.IsActive&&quietWindow==GetForegroundWindow()){
+   autoWaiting=true;quiet.Restart();quietTimer.Start();
+  }
+  pauseSent="";
+ }
+ void PauseTask(string reason){
+  if(!busy||token!=""||Guiding||runId==""||pauseSent==runId)return;
+  pauseSent=runId;quietWindow=reason=="move"?GetForegroundWindow():IntPtr.Zero;
+  try{output.WriteLine(json.Serialize(new{kind="pause",sid,runId,reason}));State("正在暂停…");}
+  catch(IOException){pauseSent="";State("连接中断 · 请检查操作状态");}
+ }
+ void ContinueTask(bool automatic){
+  if(!paused||key!=""||token!=""||Guiding||runId=="")return;
+  CancelQuiet();
+  if(live)ResetUtterance();
+  try{output.WriteLine(json.Serialize(new{kind="continue",sid,runId,automatic}));State("正在重新观察…");}
+  catch(IOException){State("连接中断 · 请检查操作状态");}
+ }
+ void PhysicalInput(string reason){
+  if(autoWaiting||pauseSent!=""){
+   if(reason=="move")quiet.Restart();
+   else{quietWindow=IntPtr.Zero;CancelQuiet();}
+   return;
+  }
+  if(token!=""||mousePending||Guiding||phase=="question"||phase=="approval")return;
+  if(!busy&&key!=""&&action=="send"){
+   string ticket=key;
+   w.Dispatcher.BeginInvoke(DispatcherPriority.Send,new Action(()=>{
+    if(!closing&&key==ticket&&mouseMode.IsChecked)TakeOver();
+   }));
+   return;
+  }
+  if(!busy)return;
+  mousePending=true;var id=runId;
+  w.Dispatcher.BeginInvoke(DispatcherPriority.Send,new Action(()=>{
+   mousePending=false;
+   if(!closing&&id==runId&&mouseMode.IsChecked&&token=="")PauseTask(reason);
+  }));
  }
 }

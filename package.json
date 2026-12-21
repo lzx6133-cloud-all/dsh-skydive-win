@@ -1,6 +1,6 @@
 {
   "name": "dsh-skydive-win",
-  "version": "2.5.0",
+  "version": "2.9.2",
   "description": "Windows 电脑助手，支持实时语音操控（边操作边补指令、随时打断）、本地听写、GPU 加速和独立授权。首次启用自动下载 SenseVoice 识别包。",
   "type": "module",
   "icon": "./whale-256.png",
@@ -38,6 +38,7 @@
     "client.js",
     "config.mjs",
     "guide.mjs",
+    "instant.mjs",
     "desktop.mjs",
     "observer.mjs",
     "voice-pack.mjs",

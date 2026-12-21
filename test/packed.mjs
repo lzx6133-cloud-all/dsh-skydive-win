@@ -52,10 +52,29 @@ await once(server,'listening')
 const provider='skydive-demo',model='mock-flash'
 const probe=join(dir,'probe.mjs')
 fs.writeFileSync(probe,`
+import {observe} from '${pathToFileURL(join(base,'observer.mjs')).href}'
 import {chooseControl} from '${pathToFileURL(join(base,'guide.mjs')).href}'
 export const inject=['llm']
 export function apply(ctx){
+ // Synthetic session events must not be stored in DSH session history.
+ observe({on:(name,f)=>ctx.on(name==='session/event'?'probe/session':name,f)},()=>{})
  process.on('message',async msg=>{
+  if(msg.test==='fence'){
+   const sessionId='test-window',target={appId:'fake',windowId:'A',appName:'Demo'}
+   const emit=(method,t=target)=>ctx.emit('cua/operation-submit',{sessionId,method,target:t,finished:Promise.resolve({})})
+   const event=(type,data)=>ctx.emit('probe/session',{id:sessionId},{type,data})
+   event('tool/call',{callId:'one',name:'cua_run_code'})
+   emit('screenshot')
+   event('tool/result',{message:{source:{callId:'one'},isError:false}})
+   emit('click')
+   process.send({fence:'fresh'})
+   return
+  }
+  if(msg.test==='stale'){
+   ctx.emit('cua/operation-submit',{sessionId:'test-window',method:'click',target:{appId:'fake',windowId:'B'},finished:Promise.resolve({})})
+   process.send({fence:'unexpected'})
+   return
+  }
   if(msg.test!=='guide')return
   try{
    const r=await chooseControl(ctx.llm,msg.route,{text:'Find File',labels:['Help','File','Edit'],app:'DemoApp'},AbortSignal.timeout(8000))
@@ -66,7 +85,7 @@ export function apply(ctx){
 }`)
 const patch=join(dir,'probe.yml')
 fs.writeFileSync(patch,JSON.stringify([{id:'llm-pi-ai',config:{providers:{[provider]:{baseURL:'http://127.0.0.1:'+server.address().port+'/v1',api:'openai-completions',apiKeyEnv:'SKYDIVE_DEMO_TOKEN',models:[{id:model,name:'Mock',contextWindow:32000,maxTokens:4096,input:['text']}]}}}},{insert:[{id:'guide-probe',name:pathToFileURL(probe).href}]}]))
-const p=spawn(process.execPath,[cli,'--profile','sdk','--patch',patch],{cwd:dir,windowsHide:true,stdio:['pipe','pipe','pipe','ipc'],env:{...nodeEnv,SKYDIVE_DEMO_TOKEN:'dummy'}})
+const p=spawn(process.execPath,[cli,'--profile','sdk','--patch',patch],{cwd:dir,windowsHide:true,stdio:['pipe','pipe','pipe','ipc'],env:{...nodeEnv,SKYDIVE_DEMO_TOKEN:'dummy',SKYDIVE_RECHECK:'1'}})
 p.stdout.resume();p.stderr.resume()
 try{
  const signal=AbortSignal.timeout(16000)
@@ -78,10 +97,16 @@ try{
  assert.deepEqual(result,{index:1})
  assert.equal(hits,1)
  console.log('Packaged guide with real DSH SDK and local mock model OK')
+ // Synthetic event metadata only. No input goes to a real window or native driver.
+ const exit=once(p,'exit',{signal})
+ p.send({test:'fence'})
+ const answer=await Promise.race([once(p,'message',{signal}),exit])
+ assert.equal(answer[0]?.fence,'fresh')
+ p.send({test:'stale'})
+ assert.equal((await exit)[0],78)
+ console.log('SDK event dispatch: fresh target admitted, stale window blocked')
 }finally{
  if(p.exitCode===null){p.kill();await once(p,'exit')}
  server.close()
  fs.rmSync(dir,{recursive:true,force:true})
 }
-
-

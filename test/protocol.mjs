@@ -167,6 +167,44 @@ test('prewarm never prompts before a user sends and accepts a queued first turn'
   task.close()
  }
 })
+test('history matches parallel calls, masks arguments, bounds rows and keeps partial results on pause',()=>{
+ const {task,posted}=harness()
+ task.ready=true;task.send("private goal")
+ const event=(type,data)=>task.receive({method:'session.event',params:{sessionId:task.sid,event:{type,data}}})
+ const call=(callId,name)=>event('tool/call',{callId,name,arguments:{code:'app.typeText("private text")'}})
+ const result=(id,isError)=>event('tool/result',{message:{source:{callId:id},isError,content:'private result'}})
+ const rows=()=>posted.at(-1).history
+ call('a','cua_run_code')
+ const first=rows()
+ task.operation({sessionId:task.sid,app:'private title',label:'点击控件',icon:'click'})
+ call('b','private tool')
+ call('b','duplicate')
+ result('b',true);result('b',false)
+ assert.deepEqual(rows().map(x=>x.outcome),['running','error'])
+ result('a',false)
+ assert.equal(first[0].outcome,'running')
+ assert.equal(rows()[0].outcome,'returned')
+ assert.ok(rows().every(x=>x.elapsed>=0))
+ assert.ok(!JSON.stringify(rows()).includes('private'))
+ for(let i=0;i<32;i++){call(i,'read');result(i,false)}
+ assert.equal(rows().length,30)
+ assert.equal(rows()[0].number,5)
+ call('pending','edit')
+ assert.ok(task.pause('manual'))
+ assert.equal(task.autoAllowed,false)
+ assert.equal(rows().at(-1).outcome,'unknown')
+ const id=task.runId
+ assert.equal(task.continueRun(id,true),false)
+ task.start=()=>{}
+ assert.ok(task.continueRun(id,false))
+ call('after','search');result('after',false)
+ assert.equal(rows().at(-2).outcome,'unknown')
+ assert.equal(rows().at(-1).number,36)
+ task.stop(true);task.send('new task')
+ assert.deepEqual(rows(),[])
+ task.close()
+})
+
 test('activity stays local to this turn and takeover ignores late events',()=>{
  const {task,posted}=harness()
  task.busy=true;task.prompted=true

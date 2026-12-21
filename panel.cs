@@ -18,7 +18,7 @@ partial class PanelApp {
  [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
  [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr hwnd,int id,uint mods,uint key);
  [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr hwnd,int id);
- void Reveal(){w.Show();w.WindowState=WindowState.Normal;w.Activate();if(token=="")input.Focus();else UI<Button>("Decline").Focus();}
+ void Reveal(){ExpandTask();w.Show();w.WindowState=WindowState.Normal;w.Activate();if(token=="")input.Focus();else UI<Button>("Decline").Focus();}
  // Only monitor Esc while a task or a hands-free mode is active.
  delegate IntPtr KeyboardProc(int code,IntPtr message,IntPtr data);
  [DllImport("user32.dll")] static extern IntPtr SetWindowsHookExW(int type,KeyboardProc proc,IntPtr module,uint thread);
@@ -43,6 +43,8 @@ partial class PanelApp {
   if(escapeHook==IntPtr.Zero)UI<Button>("Take").ToolTip="双击 Esc 不可用 · 请点击接管";
  }
  IntPtr OnKeyboard(int code,IntPtr message,IntPtr data){
+  if(code==0&&mouseMode!=null&&mouseMode.IsChecked&&Marshal.ReadInt32(data)!=0x1b&&
+     (Marshal.ReadInt32(data,8)&0x90)==0&&(!w.IsActive||autoWaiting))PhysicalInput("key");
   // KBDLLHOOKSTRUCT: vkCode, scanCode, flags, time. Never consume input.
   if(code==0&&watchEscape&&Marshal.ReadInt32(data)==0x1b){
    int flags=Marshal.ReadInt32(data,8);
@@ -116,12 +118,14 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
   if(token!=""&&WantsStream){
    if(!live||!capturing||boundary!=""){ReplyHint(reconnect.IsEnabled?"语音正在重连…":"语音准备中…");return;}
    if(secure){ReplyHint("实时语音保持开启 · 请手动处理授权");return;}
+   if(RequireWake){ReplyHint(Awake?"大肥鱼在听 · 请说回答":"先说「大肥鱼」，再说选项或回答");return;}
    ReplyHint(options.Count==0?"正在听 · 说「回答」加内容，或说「取消」":options[0] is CheckBox?"正在听 · 逐项选择，再说「回复」":"正在听 · 说「选第一个」或直接说选项即可提交");
    return;
   }
   if(token!=""&&secure&&cmdOn&&!stopOnly){hint.Text="当前窗口可说「确认授权」或「拒绝」";hint.Visibility=Visibility.Visible;}else hint.Visibility=Visibility.Collapsed;
  }
  void Answer(bool yes){
+   if(!yes)ClearFlow();
    if(token=="")return;
    var selected=new List<string>();
    foreach(var o in options)if(o.IsChecked==true)selected.Add((string)o.Tag);
@@ -137,19 +141,20 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
   if(had){if(oneQuestion)StopLive();else ResetUtterance();}
   UI<TextBlock>("VoiceHint").Visibility=Visibility.Collapsed;Layout();input.Focus();}
  void Layout(){
-  WatchMouse(!closing&&!Guiding&&mouseMode!=null&&mouseMode.IsChecked&&Pending()&&token=="");
-  WatchEscape(!closing&&(Pending()||token!=""||live||continuous||speaker!=null));
+  WatchMouse(!closing&&!Guiding&&mouseMode!=null&&mouseMode.IsChecked&&(Pending()||autoWaiting)&&token=="");
+  WatchEscape(!closing&&(paused||Pending()||token!=""||live||continuous||speaker!=null));
   bool welcomeOn=welcome!=null&&welcome.Visibility==Visibility.Visible;
   bool asking=token!=""&&!welcomeOn;
   UI<StackPanel>("Ask").Visibility=asking?Visibility.Visible:Visibility.Collapsed;
-  UI<Grid>("Strip").Visibility=(asking||welcomeOn)?Visibility.Collapsed:Visibility.Visible;
-  double width=(localActive||busy||continuous||speaker!=null||welcomeOn||asking||input.Text.Length>11||(!hideDetails&&reply.Text.Length>0))?386:272;if(w.Width!=width){var work=SystemParameters.WorkArea;w.Left=Math.Max(work.Left,Math.Min(work.Right-width,w.Left+(w.Width-width)/2));w.Width=width;}bool detail=continuous||Pending()||speaker!=null||busy||listening||!(status.Text.StartsWith("就绪")||status.Text.StartsWith("新会话")||status.Text.StartsWith("本轮结束")||status.Text=="");
+  UI<Grid>("Strip").Visibility=(asking||welcomeOn||compactTask)?Visibility.Collapsed:Visibility.Visible;
+  double width=(historyOpen||compactTask||voiceQueue.Count>0||paused||localActive||busy||continuous||speaker!=null||welcomeOn||asking||input.Text.Length>11||(!hideDetails&&reply.Text.Length>0))?386:272;if(w.Width!=width){var work=SystemParameters.WorkArea;w.Left=Math.Max(work.Left,Math.Min(work.Right-width,w.Left+(w.Width-width)/2));w.Width=width;}bool detail=compactTask||asking||paused||continuous||Pending()||speaker!=null||busy||listening||!(status.Text.StartsWith("就绪")||status.Text.StartsWith("新会话")||status.Text.StartsWith("本轮结束")||status.Text=="");
   UI<Grid>("Bar").Visibility=(detail&&!welcomeOn)?Visibility.Visible:Visibility.Collapsed;
   var take=UI<Button>("Take");
-  take.Visibility=Pending()||speaker!=null||continuous?Visibility.Visible:Visibility.Collapsed;
-  take.Content=Pending()?"接管":speaker!=null?"停读":"结束";
-  status.Margin=new Thickness(30,8,take.Visibility==Visibility.Visible?66:9,6);
-  body.Visibility=(asking||hideDetails||welcomeOn)?Visibility.Collapsed:Visibility.Visible;
+  UI<Button>("ContinueTask").Visibility=paused?Visibility.Visible:Visibility.Collapsed;
+  take.Visibility=paused||Pending()||speaker!=null||continuous?Visibility.Visible:Visibility.Collapsed;
+  take.Content=paused?"结束":Pending()?"接管":speaker!=null?"停读":"结束";
+  TaskLayout(asking,welcomeOn);
+  body.Visibility=(compactTask||asking||hideDetails||welcomeOn)?Visibility.Collapsed:Visibility.Visible;
  send.Visibility=Pending()||(!listening&&input.Text.Trim().Length>0)?Visibility.Visible:Visibility.Collapsed;
  mic.Visibility=Pending()?Visibility.Collapsed:Visibility.Visible;
  UI<System.Windows.Shapes.Path>("Arrow").Visibility=Pending()?Visibility.Collapsed:Visibility.Visible;
@@ -181,7 +186,7 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
    revealEvent=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,@"Local\DSHSkydiveReveal");
    System.Threading.ThreadPool.RegisterWaitForSingleObject(revealEvent,(x,t)=>w.Dispatcher.BeginInvoke(new Action(Reveal)),null,-1,false);
  }
-  void HidePanel(){CloseRing();if(Guiding&&Pending())TakeOver();w.Hide();}
+  void HidePanel(){ExpandTask();CloseRing();if(Guiding&&Pending())TakeOver();w.Hide();}
  void QuitPanel(){
    if((input.Text.Length>0||Dictating())&&MessageBox.Show(w,"退出会丢弃未发送的输入。确定退出电脑助手吗？","电脑助手",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)return;
    w.Close();
@@ -198,25 +203,41 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
       if(S(m,"key")!=key)return;
       key="";send.IsEnabled=!Dictating();fresh.IsEnabled=!busy;
       string error=S(m,"error");
-      if(error!=""){if(live){liveLast="";State(error);}else{EndConversation();State(error);}return;}
+      if(error!=""){ExpandTask();if(live){ClearFlow();liveLast="";State(error);}else{EndConversation();State(error);}return;}
       if(action=="send"&&input.Text==submitted)input.Clear();
-      State(busy?"正在处理…":"就绪");return;
+      State(compactTask?"正在启动…":busy?"正在处理…":"就绪");if(action=="steer")NextVoice();return;
    }
    if(S(m,"kind")!="state")return;
    string next=S(m,"sid");
+   long rev;
+   if(Int64.TryParse(S(m,"revision"),out rev)){
+    if(next==sid&&rev<=revision)return;
+    revision=rev;
+   }
+   ReadHistory(m);
+   PhaseFrom(m);
    if(next!=sid){icons.Clear();previous="";Show("");sid=next;}
    target=S(m,"title")+"  ·  "+S(m,"model");
    info.Header=sid==""?"暂无活动会话":target;
-   input.ToolTip=target+"\nEnter 发送 · Shift + Enter 换行";
+   input.ToolTip=target+"\n"+EditorKeys;
    bool wasBusy=busy;
    Work(true.Equals(Get(m,"busy")));
    var answer=S(m,"reply");
    if(previous!=answer){previous=answer;Show(answer);}
+   if(paused||phase=="error"||phase=="done"||wasBusy&&!busy)ExpandTask();
    RenderState(m,wasBusy,answer);
+   if(phase=="error"||paused){ClearFlow();Layout();}
+   else if(phase=="done")NextVoice();
  }
   void Request(string op){
     if(key!=""||(Dictating()&&!live))return;
    if(op!="new"&&sid==""){State("请等待电脑助手连接");return;}
+   if(op=="new")ClearFlow();
+   if(op=="send"&&paused){
+    if(input.Text.Trim()=="继续"){input.Clear();ContinueTask(false);}
+    else State("请先继续或结束暂停的任务");
+    return;
+   }
    if(op=="send"&&input.Text.Trim()=="")return;
    
    if(Guiding&&op=="send"){Guide(input.Text);return;}
@@ -336,7 +357,7 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
   var voiceMenuItem=new MenuItem{Header="语音命令：关",IsCheckable=true,IsChecked=false};voiceItem=voiceMenuItem;
   voiceMenuItem.Click+=(o,a)=>{voiceEnabled=voiceMenuItem.IsChecked;SyncVoice();};
   menu.Items.Add(voiceMenuItem);
-  SetupLocal(menu);SetupReplies();
+  SetupLocal(menu);SetupReplies();SetupFlow(menu);
   SetupConversation(menu);SetupModes(menu);
   var about=new MenuItem{Header="关于 Skydive · 给个 star"};
   about.Click+=(o,a)=>{ShowWelcome(false);};
@@ -344,7 +365,7 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
   var quit=new MenuItem{Header="退出电脑助手"};
   menu.Items.Add(quit);quit.Click+=(o,a)=>QuitPanel();
  w.IsVisibleChanged+=(o,a)=>{if(output!=null)try{output.WriteLine(json.Serialize(new{kind="visibility",visible=w.IsVisible}));}catch(IOException){}};
- fold.Click+=(o,a)=>{hideDetails=!hideDetails;Layout();};
+ fold.Click+=(o,a)=>{hideDetails=!hideDetails;if(hideDetails)historyOpen=false;Layout();};
  UI<Grid>("Bar").MouseLeftButtonDown+=(o,a)=>Drag();
  UI<Border>("Grip").MouseLeftButtonDown+=(o,a)=>Drag();
  Point origin=new Point();
@@ -354,14 +375,13 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
  UI<Button>("Accept").Click+=(o,a)=>Answer(true);UI<Button>("Decline").Click+=(o,a)=>Answer(false);
  mic.Click+=(o,a)=>Dictate();UI<Button>("Live").Click+=(o,a)=>ToggleLive();send.Click+=(o,a)=>Go();
  input.TextChanged+=(o,a)=>{if(autoListening&&!writingVoice)EndConversation();if(input.Text.Length==0)draftSid="";else if(draftSid=="")draftSid=sid;UI<TextBlock>("Hint").Visibility=input.Text.Length==0?Visibility.Visible:Visibility.Hidden;Layout();};
- input.PreviewKeyDown+=(o,a)=>{if(a.Key==Key.Enter&&Keyboard.Modifiers==ModifierKeys.None){a.Handled=true;if(!busy)Go();}};
- w.PreviewKeyDown+=(o,a)=>{if(a.Key==Key.Escape){a.Handled=true;if(Pending()||continuous||speaker!=null||token!="")TakeOver();else if(live||WantsStream){State("实时语音仍开启 · 点击声波关闭");}else if(localActive){StopLocal();SyncVoice();State("已取消听写");}else if(speech!=null)Dictate();else {hideDetails=true;State("就绪");}}};
+ SetupTaskPanel();
   w.Closed+=(o,a)=>{closing=true;reconnect.Stop();CloseRing();WatchMouse(false);WatchEscape(false);CloseWorker();CancelRead();CancelAuto();StopCmd();if(revealEvent!=null)revealEvent.Dispose();if(speech!=null)speech.Dispose();};
   welcome=UI<Border>("Welcome");
   UI<Button>("Star").Click+=(o,a)=>{try{Process.Start(new ProcessStartInfo(starUrl){UseShellExecute=true});}catch(Exception ex){State("打不开浏览器 · "+ex.Message);}CloseWelcome();};
   UI<Button>("Start").Click+=(o,a)=>CloseWelcome();
   w.IsVisibleChanged+=(o,a)=>{if(!w.IsVisible){
-    reconnect.Stop();EndConversation();
+    ClearFlow();CancelQuiet();reconnect.Stop();EndConversation();
     if(live)StopLocal();else StopDictation();
     CloseWorker();
    }else if(WantsStream)StartLive();else WarmLocal();SyncVoice();};

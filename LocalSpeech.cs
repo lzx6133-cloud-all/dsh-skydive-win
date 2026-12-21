@@ -67,7 +67,7 @@ partial class PanelApp {
   streamWatch.Restart();wave.Start();WaveTick();SyncVoice();Layout();
  }
  void StopLive(){
-  liveWanted=false;oneQuestion=false;retrySeconds=1;reconnect.Stop();
+  ClearFlow();liveWanted=false;oneQuestion=false;retrySeconds=1;reconnect.Stop();
   if(!live){WaveTick();SyncVoice();State("实时语音已关闭");return;}
   // Retire this stream before another one can start. Queued callbacks
   // from a retired process are discarded by the recognizer identity check.
@@ -81,6 +81,9 @@ partial class PanelApp {
   EndConversation();CancelRead();StopDictation();liveWanted=true;StartLive();
  }
  void WaveTick(){
+  if(wakeUntil!=DateTime.MinValue&&!Awake){
+   ResetWake();WakeHint("正在听 · 请先说大肥鱼");
+  }
   UI<Button>("Live").ToolTip=WantsStream?"关闭实时语音 · 接管任务不会关麦":"开启实时语音";
   var bars=waveBars.Children;
   int[] shape={6,13,9};
@@ -95,6 +98,20 @@ partial class PanelApp {
  void LiveFinal(string text,float score){
   text=(text??"").Trim();Partial("");
   if(boundary!="")return;
+  bool called=wakeWord.IsMatch(text),awake=Awake;
+  ResetWake();
+  if(RequireWake&&!called&&!awake&&!LiveRoute.IsStop(text)&&Spoken(text)!="关闭实时语音"){
+   earlySent=candidate="";WakeHint("正在听 · 请先说大肥鱼");return;
+  }
+  text=wakeWord.Replace(text,"").Trim();
+  if(text==""){
+   earlySent=candidate="";
+   if(called&&RequireWake&&live&&speaker==null&&(token==""||!secure)&&score>=LiveRoute.Min&&score<=1){
+    wakeUntil=DateTime.UtcNow.AddSeconds(5);
+    WakeHint("大肥鱼在听 · 5 秒内请说"+(token==""?"指令":"回答"));
+   }
+   return;
+  }
   if(token!=""&&live){
    if(Spoken(text)=="关闭实时语音"||Spoken(text)=="关闭语音"){StopLive();return;}
    if(Spoken(text)=="取消"&&!secure){SpokenAnswer(text,score);return;}
@@ -103,17 +120,17 @@ partial class PanelApp {
    return;
   }
   if(live&&Spoken(text)=="关闭实时语音"){StopLive();return;}
-  long now=DateTime.UtcNow.Ticks/TimeSpan.TicksPerMillisecond;
-  bool duplicate=LiveRoute.IsDuplicate(text,liveLast,now-liveAt,6000);
-  string decision=LiveRoute.Decide(sid!="",busy,token!="",speaker!=null,text,score,duplicate);
-  if(decision=="ignore")return;
-  if(decision=="stop"){liveLast="";LiveStop();return;}
-  if(decision=="confirm"||key!=""){
-   writingVoice=true;try{input.Text=text;input.CaretIndex=text.Length;}finally{writingVoice=false;}
-   State("已听写 · 核对后发送");return;
+  if(live&&speaker==null&&score>=LiveRoute.Min&&score<=1&&HistoryCommand(Spoken(text)))return;
+  if(paused){
+   if(score<LiveRoute.Min||Single.IsNaN(score)||speaker!=null)return;
+   var command=Spoken(text);
+   if(command=="继续"||command=="继续执行"||command=="继续刚才的任务")ContinueTask(false);
+   else if(command=="结束任务"||command=="取消任务"||command=="停"||command=="停止"||command=="接管")TakeOver();
+   else {CancelQuiet();State("已暂停 · 说「继续」或「结束任务」");}
+   return;
   }
-  if(decision=="steer"){LiveRequest("steer",text);return;}
-  LiveRequest("send",text);
+  if(busy&&token==""&&Spoken(text)=="暂停"){PauseTask("voice");return;}
+  RouteVoice(text,score);
  }
  void LiveStop(){
   CancelRead();CancelAuto();
@@ -127,17 +144,17 @@ partial class PanelApp {
  void LiveRequest(string kind,string text){
   if(Guiding||key!=""||sid=="")return;
   CancelRead();
-  if(kind=="send"||kind=="steer"){liveLast=text;liveAt=DateTime.UtcNow.Ticks/TimeSpan.TicksPerMillisecond;}
+  if(kind=="send"||kind=="steer"||kind=="replace"){liveLast=text;liveAt=DateTime.UtcNow.Ticks/TimeSpan.TicksPerMillisecond;}
   action=kind;key=Guid.NewGuid().ToString();submitted=text;
   send.IsEnabled=false;fresh.IsEnabled=false;
   State(kind=="steer"?"正在插入补充指令…":"正在发送…");
-  try{output.WriteLine(json.Serialize(new{kind,sid,key,text,app=appName,note,fast=Fast}));}
+  try{output.WriteLine(json.Serialize(new{kind,sid,key,runId,replaces=kind=="replace"?replaceKey:"",text,app=appName,note,fast=Fast}));}
   catch(IOException){key="";send.IsEnabled=true;State("主程序已断开");}
  }
  void LocalError(string reason){
   CloseWorker();
   if(!localActive)return;
-  StopLocal();EndConversation();State(reason);RetryStream();
+  ClearFlow();StopLocal();EndConversation();State(reason);RetryStream();
  }
  void WarmLocal(){
   if(closing||!w.IsVisible||!localOption.IsChecked||recognizer!=null)return;
@@ -196,7 +213,13 @@ partial class PanelApp {
   if(!live&&token!="")return;
   if(kind=="flushed"){if(boundary==S(m,"ticket")){boundary="";UpdateHint();}return;}
   if(boundary!=""&&(kind=="partial"||kind=="final"))return;
+  if(kind=="gap"||kind=="empty_segment"){
+   ResetWake();earlySent=candidate="";Partial("");if(kind=="gap")State("音频中断 · 请重说");return;
+  }
   if(kind=="partial"){
+   if(live&&RequireWake&&Awake)wakeStarted=true;
+   if(live&&RequireWake&&!Awake&&!wakeWord.IsMatch(S(m,"text"))){candidate="";Partial("");return;}
+   PreviewVoice(S(m,"text"));
    if(token=="")Partial(S(m,"text"));else if(!secure)ReplyHint("正在听 · "+S(m,"text"));
    return;
   }
@@ -226,6 +249,6 @@ partial class PanelApp {
   if(!live)return;
   listening=on;
   if(!on){LocalError("语音流已中断");return;}
-  streamWatch.Restart();retrySeconds=1;capturing=true;State(device+" · 正在听");UpdateHint();
+  streamWatch.Restart();retrySeconds=1;capturing=true;State(device+(RequireWake?" · 请先说大肥鱼":" · 正在听"));UpdateHint();
  }
 }

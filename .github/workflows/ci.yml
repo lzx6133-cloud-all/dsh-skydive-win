@@ -74,3 +74,33 @@ jobs:
           $forbidden = $files | Where-Object { $_ -match '^(panel\.cs|Conversation\.cs|LocalSpeech\.cs|VoicePolicy\.cs|LiveRoute\.cs|build\.ps1|make-icon\.ps1|docs/README\.en\.md|docs/PUBLISH\.md)$' }
           if ($forbidden) { throw "should not ship: $($forbidden -join ', ')" }
           Write-Host "packed $($files.Count) files, all required entries present"
+
+  # 一键回归闸门：node 侧测试全跑一遍，WPF 面板回归在有 csc 时一并跑。
+  # 与 publish 工作流互不影响；失败只挡 ci，不会挡住已推送的 tag。
+  regression:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build panel if csc is available
+        id: build
+        shell: pwsh
+        run: |
+          $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          if (-not (Test-Path $csc)) {
+            Write-Host "csc.exe not found - WPF step will be reported as SKIP"
+            "SKYDIVE_SKIP_WPF=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            exit 0
+          }
+          pwsh -NoProfile -File ./build.ps1
+          if ($LASTEXITCODE -ne 0) { throw "build.ps1 failed" }
+          Write-Host "panel rebuilt, integrity.json refreshed"
+
+      - name: Regression gate (node test/run-all.mjs)
+        shell: pwsh
+        run: node test/run-all.mjs
