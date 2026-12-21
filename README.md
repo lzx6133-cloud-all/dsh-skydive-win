@@ -42,6 +42,7 @@
 
 - 进度和结果在 `~/.dsh/skydive-health.txt` 里搜索 `voice-pack` 行；下载完成前语音按钮会提示识别器不可用
 - 想跳过自动下载：新建空文件 `~/.dsh/skydive-private/no-voice-pack`
+- 从 2.3 升上来的老安装：下次启动会检测到缺 SenseVoice 模型，自动补拉一次 2.4 的包，并把旧的 `voice/small`（约 460 MB）删掉
 - 网络受限时也可以手动装：下载同一个 tgz，把里面的 `voice/` 解到插件目录即可；旧的离线整包 `dsh-skydive-win-2.2.0-offline.tgz` 也仍然可用
 - 停止口令不依赖语音包，下载期间照样能说「等等」「算了」打断
 

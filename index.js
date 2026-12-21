@@ -117,8 +117,11 @@ export function apply(ctx){
  }
   log('sidebar-ready')
   // 轻量包不带识别运行时：缺 voice/ 就后台拉一次语音包，失败只写日志，绝不阻塞浮窗。
-  if(statSync(join(home,'skydive-private','no-voice-pack'),{throwIfNoEntry:false})===undefined){
-   ensureVoicePack(dir,{log:line=>log('voice-pack '+line)})
+  // 2.4 起同时检查 SenseVoice 模型：老用户装着 2.3 的 Whisper 包时也会补拉一次。
+  const hasPython=statSync(join(dir,'voice','runtime','python.exe'),{throwIfNoEntry:false})
+  const hasSense=statSync(join(dir,'voice','sensevoice','model.int8.onnx'),{throwIfNoEntry:false})
+  if((!hasPython||!hasSense)&&statSync(join(home,'skydive-private','no-voice-pack'),{throwIfNoEntry:false})===undefined){
+   ensureVoicePack(dir,{force:Boolean(hasPython),log:line=>log('voice-pack '+line)})
     .then(r=>log('voice-pack '+r.status+(r.detail?' '+r.detail:'')))
     .catch(e=>log('voice-pack error '+(e?.message||e)))
   }

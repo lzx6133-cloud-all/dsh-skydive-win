@@ -147,6 +147,13 @@ export async function ensureVoicePack(root, options = {}) {
       log('解包后仍找不到 python.exe')
       return { status: 'failed', detail: 'extract' }
     }
+    // 2.4.0 起用 SenseVoice 取代 Whisper：包内自带模型后，旧安装里的 voice/small 可以删掉（约 460 MB）。
+    const sense = join(root, 'voice', 'sensevoice', 'model.int8.onnx')
+    const legacy = join(root, 'voice', 'small')
+    if ((await exists(sense)) && (await exists(legacy))) {
+      await rm(legacy, { recursive: true, force: true }).catch(() => {})
+      log('已清理旧的 Whisper 模型')
+    }
     await writeFile(join(privateDir, 'python.txt'), python, 'utf8')
     await rm(archive, { force: true })
     log('语音包就位')
@@ -162,5 +169,7 @@ export async function ensureVoicePack(root, options = {}) {
 /** 只读状态，供浮窗/命令显示。 */
 export async function voicePackStatus(root) {
   const python = join(root, 'voice', 'runtime', 'python.exe')
-  return (await exists(python)) ? 'present' : 'missing'
+  if (!(await exists(python))) return 'missing'
+  const sense = join(root, 'voice', 'sensevoice', 'model.int8.onnx')
+  return (await exists(sense)) ? 'present' : 'outdated'
 }
