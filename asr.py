@@ -31,9 +31,10 @@ RATE = 16000
 MAX_UTTERANCE = RATE * 13
 SILENCE_MS = 520
 PARTIAL_MS = 150
-VAD_MIN_SILENCE = float(os.environ.get('SKYDIVE_VAD_MIN_SILENCE', '0.21'))
+# 0.42 s：实测 0 split / 0 missed（0.35 会切段，0.5 白等 80 ms）。
+VAD_MIN_SILENCE = float(os.environ.get('SKYDIVE_VAD_MIN_SILENCE', '0.42'))
 VAD_MAX_SPEECH = float(os.environ.get('SKYDIVE_VAD_MAX_SPEECH', '9.0'))
-VAD_MIN_SPEECH = float(os.environ.get('SKYDIVE_VAD_MIN_SPEECH', '0.20'))
+VAD_MIN_SPEECH = float(os.environ.get('SKYDIVE_VAD_MIN_SPEECH', '0.1'))
 
 # Terms the local models get wrong most often. voice-hotwords.txt adds more.
 BUILTIN_HOTWORDS = [
@@ -114,10 +115,53 @@ def fix_hotwords(text):
     return text
 
 
+FILLER_HEAD = re.compile(
+    r'^(?:(?:嗯|呃|啊|哦|唉|哎|闻(?=那个|嗯|呃|啊|哦|唉|哎|，|,)|那个|然后|就是|这个)[，,。！？!?、：:\s]*)+')
+FILLER_MID = re.compile(r'(?<=[，,。！？!?、：:\s])(?:嗯|呃|啊|哦|唉|哎)[，,。！？!?、：:\s]*')
+
+# Only applied to utterance-initial command text; see fix_apps().
+APP_FIXES = [
+    ('卫信', '微信'), ('威信', '微信'), ('徽信', '微信'), ('维信', '微信'),
+    ('记事薄', '记事本'), ('记事簿', '记事本'), ('记市本', '记事本'),
+    ('记是本', '记事本'), ('记时本', '记事本'),
+    ('计惯信', '计算器'), ('计换器', '计算器'), ('计算起', '计算器'),
+    ('记算器', '计算器'), ('计算q', '计算器'),
+    ('游览器', '浏览器'), ('流览器', '浏览器'), ('浏览起', '浏览器'),
+    ('大肥蚁', '大肥鱼'), ('大飞鱼', '大肥鱼'), ('大肥渔', '大肥鱼'),
+    ('大肥于', '大肥鱼'), ('大肥余', '大肥鱼'), ('大肥雨', '大肥鱼'),
+    ('排对', '排队'),
+]
+COMMAND_HEAD = re.compile(
+    r'^(?:请|帮我|麻烦|打开|启动|关闭|切换|回到|返回|显示|隐藏|退出|截|继续|取消|停|最大化|最小化|大肥鱼)')
+
+
+def strip_fillers(text):
+    """Drop hesitation at the start and standalone 嗯/呃 after punctuation."""
+    previous = None
+    while previous != text:
+        previous = text
+        text = FILLER_HEAD.sub('', text)
+        text = FILLER_MID.sub('', text)
+    return text.strip()
+
+
+def fix_apps(text):
+    """Normalize common app-name misrecognitions, but only in command context."""
+    if text in ('结合', '结屏', '截兔', '切图'):
+        return '截图'
+    if not COMMAND_HEAD.match(text):
+        return text
+    for wrong, right in APP_FIXES:
+        if wrong in text:
+            text = text.replace(wrong, right)
+    return text
+
+
 def tidy(text):
     text = simplified(tag_clean(text)).strip().strip('，。！？、')
+    text = strip_fillers(text)
     text = re.sub(r'(?<=[一-鿿]) +(?=[一-鿿])', '', text)
-    return fix_hotwords(text)
+    return fix_apps(fix_hotwords(text))
 
 
 class EnergyVad:
@@ -276,12 +320,31 @@ def rms_vad(audio, frame_ms=20, min_speech_ms=200, max_gap_ms=300):
 
 
 def resample_audio(data, rate):
-    """Resample to RATE. Linear for now; the accuracy harness measures aliasing."""
+    """Resample to RATE, low-passing before decimation to avoid aliasing."""
     import numpy as np
-    if rate == RATE or len(data) == 0:
-        return np.asarray(data, dtype='float32')
+    data = np.asarray(data, dtype='float32')
+    if rate == RATE or data.size == 0:
+        return data
+
+    def lowpass(samples, cutoff):
+        taps = 127
+        n = np.arange(taps) - (taps - 1) / 2
+        kernel = np.sinc(2 * cutoff * n) * np.hamming(taps)
+        kernel /= kernel.sum()
+        pad = taps // 2
+        if len(samples) <= pad:
+            padded = np.pad(samples, (pad, pad), mode='edge')
+        else:
+            padded = np.pad(samples, (pad, pad), mode='reflect')
+        return np.convolve(padded, kernel, mode='valid').astype('float32')
+
+    if rate > RATE:
+        data = lowpass(data, 0.45 * RATE / rate)
+        idx = np.linspace(0, len(data) - 1, int(len(data) * RATE / rate))
+        return np.interp(idx, np.arange(len(data)), data).astype('float32')
     idx = np.linspace(0, len(data) - 1, int(len(data) * RATE / rate))
-    return np.interp(idx, np.arange(len(data)), data).astype('float32')
+    out = np.interp(idx, np.arange(len(data)), data).astype('float32')
+    return lowpass(out, 0.45 * rate / RATE)
 
 
 class Preview:

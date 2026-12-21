@@ -9,7 +9,19 @@ import {join, resolve} from 'node:path'
 const root = process.env.SKYDIVE_PLUGIN_ROOT
   ? resolve(process.env.SKYDIVE_PLUGIN_ROOT)
   : resolve(import.meta.dirname, '..')
-const voice = join(root, 'voice')
+const voice = [
+  process.env.SKYDIVE_VOICE,
+  join(root, 'voice'),
+  join(root, 'build', 'voice'),
+  join(root, '..', 'build', 'stage', 'voice'),
+  join(root, '..', 'build', 'clean', 'voice'),
+].filter(Boolean).map(path => resolve(path)).find(path =>
+  existsSync(join(path, 'runtime', 'python.exe')) &&
+  existsSync(join(path, 'sensevoice', 'model.int8.onnx')))
+if (!voice) {
+  console.log('skip: voice pack / sensevoice model not installed')
+  process.exit(0)
+}
 const python = join(voice, 'runtime', 'python.exe')
 const asr = join(root, 'asr.py')
 const model = join(voice, 'sensevoice', 'model.int8.onnx')
@@ -37,7 +49,11 @@ if (synth.status !== 0 || !existsSync(wav)) {
   process.exit(0)
 }
 
-const run = spawnSync(python, ['-I', '-B', asr, '--file', wav], {encoding: 'utf8', timeout: 180000})
+const run = spawnSync(python, ['-I', '-B', asr, '--file', wav], {
+  encoding: 'utf8',
+  timeout: 180000,
+  env: {...process.env, SKYDIVE_VOICE: voice},
+})
 rmSync(work, {recursive: true, force: true})
 if (run.status !== 0) {
   console.error(run.stderr || run.stdout)
