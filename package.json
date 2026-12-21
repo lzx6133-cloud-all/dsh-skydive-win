@@ -1,11 +1,11 @@
 {
   "name": "dsh-skydive-win",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "Windows 电脑助手，支持实时语音操控（边操作边补指令、随时打断）、本地听写、GPU 加速和独立授权。离线完整版含 Whisper Small。",
   "type": "module",
   "icon": "./whale-256.png",
   "license": "MIT",
-  "author": "txyiloveyou",
+  "author": "zxl <281124335+lzx6133-cloud-all@users.noreply.github.com> (https://github.com/lzx6133-cloud-all)",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/lzx6133-cloud-all/dsh-skydive-win.git"
