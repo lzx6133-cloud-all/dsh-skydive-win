@@ -7,6 +7,7 @@ import {join} from 'node:path'
 import {homedir} from 'node:os'
 import {defaultSelection} from './config.mjs'
 import {DesktopTask} from './desktop.mjs'
+import {ensureVoicePack} from './voice-pack.mjs'
 const dir=fileURLToPath(new URL('.',import.meta.url))
 /** 发布包自带 integrity.json；面板 exe 被替换或截断时拒绝启动，而不是照跑。 */
 export function verifyPanel(base=dir){
@@ -114,8 +115,14 @@ export function apply(ctx){
       else reset('就绪')
    })
  }
- log('sidebar-ready')
- const request=join(home,'skydive-open.request')
+  log('sidebar-ready')
+  // 轻量包不带识别运行时：缺 voice/ 就后台拉一次语音包，失败只写日志，绝不阻塞浮窗。
+  if(statSync(join(home,'skydive-private','no-voice-pack'),{throwIfNoEntry:false})===undefined){
+   ensureVoicePack(dir,{log:line=>log('voice-pack '+line)})
+    .then(r=>log('voice-pack '+r.status+(r.detail?' '+r.detail:'')))
+    .catch(e=>log('voice-pack error '+(e?.message||e)))
+  }
+  const request=join(home,'skydive-open.request')
  const timer=setInterval(()=>{
    const item=statSync(request,{throwIfNoEntry:false})
    if(item?.isFile())try{unlinkSync(request);if(Date.now()-item.mtimeMs<30000)control('show')}catch{}

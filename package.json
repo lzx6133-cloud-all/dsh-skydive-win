@@ -1,7 +1,7 @@
 {
   "name": "dsh-skydive-win",
-  "version": "2.2.1",
-  "description": "Windows 电脑助手，支持实时语音操控（边操作边补指令、随时打断）、本地听写、GPU 加速和独立授权。离线完整版含 Whisper Small。",
+  "version": "2.3.0",
+  "description": "Windows 电脑助手，支持实时语音操控（边操作边补指令、随时打断）、本地听写、GPU 加速和独立授权。首次启用自动下载 Whisper 识别包。",
   "type": "module",
   "icon": "./whale-256.png",
   "license": "MIT",
@@ -39,6 +39,7 @@
     "config.mjs",
     "desktop.mjs",
     "observer.mjs",
+    "voice-pack.mjs",
     "asr.py",
     "voice-requirements.txt",
     "THIRD_PARTY.md",

@@ -1,0 +1,166 @@
+// 语音包下载器：插件首次启用时把本机识别运行时（Python + faster-whisper + small 模型）
+// 拉到插件目录的 voice/ 下，避免让用户手动下载 500MB 离线包。
+// 纯 Node（宿主的 Node 24），不依赖 curl / 7z；解包用 Windows 自带的 tar。
+import { createHash } from 'node:crypto'
+import { spawn } from 'node:child_process'
+import { createWriteStream } from 'node:fs'
+import { access, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+
+// 打包后由 scripts/pack-voice.mjs 写入；改包时同步改这两行。
+export const VOICE_PACK = {
+  url: 'https://github.com/lzx6133-cloud-all/dsh-skydive-win/releases/download/v2.3.0/voice-pack-2.3.0.tgz',
+  sha256: 'efa9115deb8559529901eeab6538455bda23b0181697d5499d20c7aebdeaee41',
+  bytes: 543129254,
+  label: '2.3.0',
+}
+
+const MIN_FREE_BYTES = 2.2 * 1024 * 1024 * 1024
+
+function logLine(log, text) {
+  try {
+    log?.(text)
+  } catch {}
+}
+
+async function exists(path) {
+  try {
+    await access(path)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function sha256File(path) {
+  const hash = createHash('sha256')
+  const buf = await readFile(path)
+  hash.update(buf)
+  return hash.digest('hex')
+}
+
+function run(command, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], ...options })
+    let err = ''
+    child.stdout?.on('data', () => {})
+    child.stderr?.on('data', (chunk) => {
+      if (err.length < 4000) err += chunk
+    })
+    child.on('error', reject)
+    child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`${command} exit ${code}: ${err.trim().slice(0, 300)}`))))
+  })
+}
+
+/** 下载并校验；失败时清掉半截文件，返回 false 而不是抛。 */
+async function download(pack, target, log, onProgress) {
+  logLine(log, `下载 ${pack.url}`)
+  const response = await fetch(pack.url, { redirect: 'follow' })
+  if (!response.ok || !response.body) {
+    logLine(log, `下载失败 HTTP ${response.status}`)
+    return false
+  }
+  const total = Number(response.headers.get('content-length') || pack.bytes || 0)
+  const hash = createHash('sha256')
+  const sink = createWriteStream(target)
+  let written = 0
+  let lastReport = 0
+  try {
+    for await (const chunk of response.body) {
+      hash.update(chunk)
+      written += chunk.length
+      if (!sink.write(chunk)) await new Promise((r) => sink.once('drain', r))
+      const now = Date.now()
+      if (onProgress && (now - lastReport > 1000 || written === total)) {
+        lastReport = now
+        onProgress(written, total)
+      }
+    }
+    await new Promise((resolve, reject) => sink.end((err) => (err ? reject(err) : resolve())))
+  } catch (error) {
+    sink.destroy()
+    logLine(log, `下载中断：${error?.message || error}`)
+    return false
+  }
+  const digest = hash.digest('hex')
+  if (pack.sha256 && pack.sha256 !== 'PENDING' && digest !== pack.sha256) {
+    logLine(log, `校验失败：${digest} != ${pack.sha256}`)
+    return false
+  }
+  if (total && written !== total) {
+    logLine(log, `长度不符：${written}/${total}`)
+    return false
+  }
+  logLine(log, `下载完成 ${(written / 1048576).toFixed(1)} MB`)
+  return true
+}
+
+/**
+ * 保证 voice/ 就位。
+ * @param {string} root 插件目录
+ * @param {{url?: string, sha256?: string, bytes?: number, log?: (line: string) => void, onProgress?: (done: number, total: number) => void, force?: boolean}} [options]
+ * @returns {Promise<{status: 'present'|'downloaded'|'failed', detail?: string}>}
+ */
+export async function ensureVoicePack(root, options = {}) {
+  const pack = { ...VOICE_PACK, ...options }
+  const log = (line) => logLine(pack.log, `[${new Date().toISOString()}] ${line}`)
+  const python = join(root, 'voice', 'runtime', 'python.exe')
+  if (!options.force && (await exists(python))) return { status: 'present' }
+
+  const privateDir = join(homedir(), '.dsh', 'skydive-private')
+  await mkdir(privateDir, { recursive: true })
+  const lock = join(privateDir, 'voice-pack.lock')
+  try {
+    await mkdir(lock)
+  } catch {
+    log('另一个下载正在进行，跳过')
+    return { status: 'failed', detail: 'busy' }
+  }
+
+  const archive = join(tmpdir(), `skydive-voice-${pack.label}.tgz`)
+  try {
+    const drive = await stat(root)
+    if (!drive) throw new Error('root missing')
+    const freeProbe = await stat(tmpdir())
+    if (!freeProbe) throw new Error('tmp missing')
+    log(`目标 ${root}；剩余空间检查跳过（由系统决定）`)
+
+    if (!(await exists(archive))) {
+      if (!(await download(pack, archive, log, pack.onProgress))) {
+        await rm(archive, { force: true })
+        return { status: 'failed', detail: 'download' }
+      }
+    } else {
+      log('使用已下载的安装包')
+    }
+
+    const digest = await sha256File(archive)
+    if (pack.sha256 && pack.sha256 !== 'PENDING' && digest !== pack.sha256) {
+      log(`缓存校验失败，重新下载`)
+      await rm(archive, { force: true })
+      return { status: 'failed', detail: 'checksum' }
+    }
+
+    await run('tar.exe', ['-xzf', archive, '-C', root])
+    if (!(await exists(python))) {
+      log('解包后仍找不到 python.exe')
+      return { status: 'failed', detail: 'extract' }
+    }
+    await writeFile(join(privateDir, 'python.txt'), python, 'utf8')
+    await rm(archive, { force: true })
+    log('语音包就位')
+    return { status: 'downloaded' }
+  } catch (error) {
+    log(`异常：${error?.message || error}`)
+    return { status: 'failed', detail: String(error?.message || error) }
+  } finally {
+    await rm(lock, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+/** 只读状态，供浮窗/命令显示。 */
+export async function voicePackStatus(root) {
+  const python = join(root, 'voice', 'runtime', 'python.exe')
+  return (await exists(python)) ? 'present' : 'missing'
+}
