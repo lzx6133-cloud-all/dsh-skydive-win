@@ -1,0 +1,7 @@
+# 面板启动前会校验 HarnessPanel.exe / *.xaml 的 SHA-256（见 integrity.json）。
+# Windows 上 core.autocrlf=true 时 checkout 会把 LF 换成 CRLF，哈希就对不上，
+# 所以这两个 XAML 必须按仓库里的字节原样取出。
+*.xaml text eol=lf
+*.exe binary
+*.png binary
+*.ico binary

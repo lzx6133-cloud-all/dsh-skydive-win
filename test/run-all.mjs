@@ -147,31 +147,40 @@ async function registerDesktopTool() {
 async function probeNoCua() {
   const notes = []
   const problems = []
+  // 需要本机 DSH 安装的检查（prepare() 要读 profile 里的 JS 配置、生成 panel.yml）。
+  // 没有安装时这一项记为 SKIP，不算闸门失败：CI runner 上没有 DSH，本地开发机有。
+  let unavailable = null
   // (a) 面板补丁：prepare() 生成的 panel.yml 里应当只有 skydive-desktop，没有任何 cua 插件
   try {
     const cfg = await import(pathToFileURL(join(ROOT, 'config.mjs')).href)
-    const plan = typeof cfg.prepare === 'function' ? await cfg.prepare() : null
-    if (!plan?.patch) problems.push('prepare() 没给出补丁路径')
-    else if (!existsSync(plan.patch)) problems.push(`prepare() 说补丁在 ${plan.patch}，但文件不存在`)
-    else {
-      const text = readFileSync(plan.patch, 'utf8')
-      const cua = [...new Set(text.match(/@deepseek-ai\/dsh-[a-z0-9-]*(?:cua|computer-use)[a-z0-9-]*/gi) ?? [])]
-      if (cua.length) problems.push(`补丁还插着 cua 插件：${cua.join('、')}`)
-      if (!/skydive-desktop/.test(text)) problems.push('补丁里没有 skydive-desktop')
-      notes.push(`面板补丁 ${plan.patch}：${cua.length ? `含 ${cua.join('、')}` : '无 cua 插件'}，${/skydive-desktop/.test(text) ? '已插 skydive-desktop' : '缺 skydive-desktop'}`)
+    if (typeof cfg.cli === 'string' && !existsSync(cfg.cli)) {
+      unavailable = `本机未安装 DeepSeek Harness（缺 ${cfg.cli}），跳过 prepare() 补丁检查`
+    } else {
+      const plan = typeof cfg.prepare === 'function' ? await cfg.prepare() : null
+      if (!plan?.patch) problems.push('prepare() 没给出补丁路径')
+      else if (!existsSync(plan.patch)) problems.push(`prepare() 说补丁在 ${plan.patch}，但文件不存在`)
+      else {
+        const text = readFileSync(plan.patch, 'utf8')
+        const cua = [...new Set(text.match(/@deepseek-ai\/dsh-[a-z0-9-]*(?:cua|computer-use)[a-z0-9-]*/gi) ?? [])]
+        if (cua.length) problems.push(`补丁还插着 cua 插件：${cua.join('、')}`)
+        if (!/skydive-desktop/.test(text)) problems.push('补丁里没有 skydive-desktop')
+        notes.push(`面板补丁 ${plan.patch}：${cua.length ? `含 ${cua.join('、')}` : '无 cua 插件'}，${/skydive-desktop/.test(text) ? '已插 skydive-desktop' : '缺 skydive-desktop'}`)
+      }
     }
   } catch (error) {
-    problems.push(`prepare() 调用失败：${error.message}`)
+    if (/找不到 DSH 命令行/.test(error.message)) unavailable = '本机未安装 DeepSeek Harness，跳过 prepare() 补丁检查'
+    else problems.push(`prepare() 调用失败：${error.message}`)
   }
-  // (b) 主进程工具表：desktop 必须真的注册得上
+  // (b) 主进程工具表：desktop 必须真的注册得上（纯静态，不依赖本机 DSH）
   const tool = await registerDesktopTool()
   if (tool.name === 'desktop') notes.push(`desktop 工具注册成功，action ${tool.actions.length} 个`)
   else problems.push(tool.why)
-  const state = problems.length ? 'FAIL' : 'PASS'
+  const state = problems.length ? 'FAIL' : unavailable ? 'SKIP' : 'PASS'
   const pending = state === 'FAIL' && !existsSync(join(ROOT, 'agent-desktop.mjs'))
     ? '待 A：适配器与工具层还没落地'
     : null
-  return {state, exit: '-', ms: 0, note: problems.length ? problems.join('；') : notes.join('；'), pending, verbose: notes.join('\n')}
+  const detail = [unavailable, ...problems, ...notes].filter(Boolean).join('；')
+  return {state, exit: '-', ms: 0, note: detail, pending, verbose: [unavailable, ...notes].filter(Boolean).join('\n')}
 }
 
 const ANSI = /\u001b\[[0-9;]*m/g

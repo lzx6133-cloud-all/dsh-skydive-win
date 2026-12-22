@@ -11,6 +11,10 @@ partial class PanelApp {
  static readonly Regex wakeWord=new Regex(@"^\s*大\s*肥\s*[鱼魚于雨余][\s，,。！!？?、：:．.]*");
  static readonly Regex opening=new Regex(@"^(?:请|帮我|请帮我)?打开(?:微信|浏览器|计算器|记事本|文件资源管理器|画图|设置|日历|时钟|酷狗音乐|网易云音乐|QQ|Chrome|Edge)(?=$|然后|接着|再|并且)",RegexOptions.IgnoreCase);
  static readonly Regex intentWord=new Regex(@"^(?:请|帮我|给我|麻烦|你能|你可以|我要|我想|打开|启动|切换|回桌面|回到|返回|进入|显示|隐藏|退出|关闭|点击|单击|双击|按下|按住|滚动|滑动|上滑|下滑|翻页|放大|缩小|最小化|最大化|移动|拖动|选中|选择|找到|查找|搜索|搜一下|查询|查看|读取|识别|复制|粘贴|输入|填写|新建|创建|整理|保存|修改|删除|清空|发送|播放|停止|继续|截屏|截图|看一下|看看|把|将|用.+(?:打开|搜索)|在.+(?:打开|搜索|找到|输入)|然后|再|接着|并且|顺便|同时|补充|改成|改为|不对|不是|排队|下一步|下一项|取消排队|open\b|click\b|search\b|start\b|show\b|type\b|next\b)",RegexOptions.IgnoreCase);
+ // 自由语音不要求「动词开头」：只要句子里带了明确的动作词就当指令，
+ // 所以「在这个浏览器里面新开一个对话窗口」也能进来；纯粹闲聊仍然挡在外面。
+ static readonly Regex actionAnywhere=new Regex(@"(新开|开一个|开个|打开|关闭|关掉|关一下|启动|切换|切回|切到|退出|最小化|最大化|放大|缩小|刷新|重新加载|登录|下单|购买|付款|支付|发送|回复|删除|删掉|清空|保存|另存为|复制|粘贴|剪切|输入|填写|搜索|搜一下|查一下|查一查|查询|查看|看一下|看看|播放|暂停|停止|继续|截屏|截图|点击|点一下|点开|双击|右键|拖动|滚动|滑动|上滑|下滑|翻页|选中|选择|找到|查找|整理|排序|新建|创建|修改|改成|改为|重命名|下载|上传|安装|卸载|重启|返回|进入|显示|隐藏|收起|展开|定位到|定位|朗读|念一下|读一下|总结|翻译|解释|压缩|解压|备份|同步|调整|开启|禁用|启用)");
+ static bool HasIntent(string text){return intentWord.IsMatch(text)||actionAnywhere.IsMatch(text);}
  string flowFile=Path.Combine(asrHome,"voice-options.txt");
  void LoadFlowOptions(){
   try{
@@ -101,14 +105,11 @@ partial class PanelApp {
   }
   if(decision=="stop"){ClearFlow();liveLast="";LiveStop();return;}
   if(spoken=="取消排队"){voiceQueue.Clear();Layout();return;}
-  // 自由语音下不强求「动词开头」：像「在这个浏览器里面新开一个对话窗口」这种
-  // 完全正常的指令，以前会被动作词白名单挡下来。现在只挡语气词/寒暄，
+  // 实时语音只执行带操作意图的话（README 2.7.1）：自由语音不再强求「动词开头」，
+  // 句中出现动作词也算；但「今天天气很好」这类闲聊不能当指令发出去。
   // 识别分低的已经在上一步走了 confirm（落草稿），不会误执行。
-  if(Regex.IsMatch(spoken,"^(嗯+|啊+|哦+|呃+|唉+|噢+|喂|谢谢|好的|好|行|可以|没事|OK|ok)$")){
-    State("听到了「"+text+"」· 没当指令");return;
-  }
-  if(RequireWake&&!intentWord.IsMatch(text)){
-    State("不像指令 · 已听到「"+text+"」");return;
+  if(!HasIntent(text)){
+    State(RequireWake?"不像指令 · 已听到「"+text+"」":"未识别为指令 · 继续听");return;
   }
   if(decision=="confirm"||float.IsNaN(score)||score>1){VoiceDraft(text,"已听写 · 核对后发送");return;}
   if(correction&&(busy||key!="")&&score>=LiveRoute.Auto){
