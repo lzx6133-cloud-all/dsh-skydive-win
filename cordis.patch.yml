@@ -3,7 +3,10 @@
       name: dsh-skydive-win
     # 语音识别服务与 provider：插件不内置模型，识别能力跟着用户 DSH 走。
     # 取不到（旧版 DSH / 未登录）时自动落回本地 voice-pack，不影响面板启动。
+    # 名字必须是本包自己的子路径：行是从本包作用域解析的，裸包名 @deepseek-ai/*
+    # 在用户目录里找不到（会被插件管理器标成「异常」）。两个入口再从正在运行的
+    # DSH 安装目录里加载自带模块，与宿主共用同一份 cordis 实例。
     - id: skydive-speech-to-text
-      name: "@deepseek-ai/dsh-experimental-speech-to-text"
+      name: "dsh-skydive-win/speech-to-text"
     - id: skydive-deepseek-asr
-      name: "@deepseek-ai/dsh-speech-to-text-deepseek"
+      name: "dsh-skydive-win/speech-to-text-deepseek"

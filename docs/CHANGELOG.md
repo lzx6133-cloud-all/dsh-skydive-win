@@ -4,6 +4,7 @@
 
 | 版本 | 时间 | 主要内容 | npm | GitHub Release |
 |---|---|---|---|---|
+| 3.1.6 | 2026-12-23（未提交） | 修复 DSH 插件管理器把本插件标成「异常」：bundle 补丁里两条宿主语音服务行原先写的是裸包名 `@deepseek-ai/dsh-experimental-speech-to-text` / `@deepseek-ai/dsh-speech-to-text-deepseek`，从用户目录的插件作用域解析不到 DSH 安装目录里的包，行加载失败 → 包状态 problem。改为本包自有的两个 exports 子路径（`./speech-to-text`、`./speech-to-text-deepseek` → `speech-to-text.mjs`、`speech-to-text-deepseek.mjs`，共用 `speech-bundled.mjs`），入口从正在运行的 DSH 安装目录（优先命令行的 `app.asar/dsh`，其次 `resources/app/dsh`）动态加载宿主自带的同一份模块，与宿主共用同一 cordis 实例。实测：从 bundle 补丁作用域与 desktop profile 作用域的 `import.meta.resolve` 均解析到入口；在 Electron 运行时里加载得到的 `SpeechToText` 是宿主 `cordis.Service` 的子类，provider 的 `inject`/`apply`/`Config` 正常；`test/protocol.mjs` 29/29 通过；线上插件目录已同步 3.1.6。 | — | — |
 | 3.0.0 | 2026-12-22（未提交） | 操控层去 cua：浮窗给模型一等公民工具 `desktop`（snapshot/find/click/set_value/key/scroll/launch/focus/screenshot/raw），底层 agent-desktop 1.4.1，后台语义投递不抢焦点；文本输入走 `set_value`（`delivered_verified`），无头 `type` 被拒；`state_root_privacy` 由 CLI 自建目录保证 ok；工具 `output.schema` 改成裸 JSON Schema 子集（`type:'json'`、`required:true` 会被宿主整条拒绝）；删 `test/instant-sdk.mjs`。自检 14 项全过，闸门 7/7。 | — | — |
 | 2.9.3 | 2026-12-21（未提交） | 识别准确率：VAD 端点 0.42 s（4 条样本 0 切段 / 0 丢句）、开头填充词与同音词归一化、127-tap 抗混叠重采样；30 条样本 exact 60%→96.7%，CER 0.409→0.033 | — | — |
 | 2.9.2 | 2026-12-21（未提交） | 提速：快速通道缓存应用句柄（省 0.1–0.7 s）、回合结束后静默预热子进程（8–12 s 冷启动不再计入第二轮）、修复预热期间首句被吞；安全：`panel.xaml`/`whale.xaml` 纳入完整性清单；稳健：语音包写入失败不再带崩宿主、发布流水线加回归测试 | — | — |

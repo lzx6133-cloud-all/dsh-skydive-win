@@ -50,6 +50,7 @@
 - 失败会明确回报并自动落回本地：`no-speech-service`（DSH 没有启用语音服务）、`credentials-rejected`（没登录）、`quota-exceeded`、`rate-limited`、超时。状态栏写明原因，下一句就用本地 SenseVoice（需要 voice-pack）。
 - 只想本地、不出网：设环境变量 `SKYDIVE_ASR_MODE=local`。轻声短句老被切掉可调 `SKYDIVE_VAD_THRESHOLD`（默认 0.35）和 `SKYDIVE_VAD_MIN_SPEECH`（默认 0.06）。
 - 隐私：云端模式只上传当前这一句音频；不开实时语音就不录音。
+- 3.1.6 修复「已安装插件」里本插件显示**异常**：3.1.0–3.1.5 的 bundle 补丁直接写了宿主内置包的裸包名（`@deepseek-ai/dsh-experimental-speech-to-text` 等），而插件装在用户目录或 profile 包仓库里，从那里解析不到 DSH 安装目录下的包，这两行就会加载失败。现在补丁改指本包自己的两个入口（`dsh-skydive-win/speech-to-text`、`dsh-skydive-win/speech-to-text-deepseek`），入口再从正在运行的 DSH 安装目录加载宿主自带的同一份模块，与宿主共用同一个 cordis 实例；宿主升级后只要包名不变就继续可用，找不到时会给出明确报错。
 - 另外两处反馈修好：朗读或等你回答时，非停止口令会给提示（不再静默丢弃）；不像指令时会显示「已听到「……」，方便判断是识别错还是它没执行。
 
 ## 2.7.1 实时语音与环境音
