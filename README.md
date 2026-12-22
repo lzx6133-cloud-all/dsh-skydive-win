@@ -13,9 +13,17 @@
 
 当前开发版本、已发布版本与待办见 [docs/STATUS.md](docs/STATUS.md)，逐版改动见 [docs/CHANGELOG.md](docs/CHANGELOG.md)。
 
+## 3.0.0 操控层换成 desktop 工具
+
+- 不再依赖内置 `cua` 或 PTC 脚本模式：浮窗给模型的是一等公民工具 `desktop`（`snapshot / find / click / set_value / key / scroll / launch / focus / screenshot / raw`），底层走 agent-desktop 1.4.1，一律后台语义投递，不抢焦点、不移动鼠标。
+- 输入文字用 `set_value`（`Win32.EM_REPLACESEL`，回执 `delivered_verified`）；无头状态下 `type` 会被策略拒绝，所以文本输入优先走 `set_value`。
+- 元素 ref 形如 `@<snapshot_id>:eN`，失效返回 `STALE_REF`，必须重新 snapshot；屏外节点标 `offscreen:true`，点它必然 `ACTION_FAILED`。
+- 私有状态目录固定为 `~/.dsh/skydive-private/agent-desktop`，首次使用由 agent-desktop 自己创建（预建目录会让 `state_root_privacy.ok=false`）。
+- 移除 `test/instant-sdk.mjs`；常用指令加速改由 `test/desktop.mjs` 的契约用例覆盖。
+
 ## 2.9.1 常用指令加速
 
-- 单独说“打开微信”“启动记事本”等明确指令时，浮窗的 SDK 进程本地生成调用计划。仍由 DSH 的 cua_run_code 执行，正常请求应用授权。同名应用不唯一时会提示核对，拒绝后不会自动重试。支持微信、记事本、计算器、画图、QQ、Edge、Chrome、网易云音乐和酷狗音乐。
+- 单独说“打开微信”“启动记事本”等明确指令时，浮窗的 SDK 进程本地生成调用计划，交给 DSH 的 `desktop` 工具、由 agent-desktop 执行（先 snapshot 取 `@ref` 再点击，默认后台、不抢焦点）。正常请求应用授权。同名应用不唯一时会提示核对，拒绝后不会自动重试。支持微信、记事本、计算器、画图、QQ、Edge、Chrome、网易云音乐和酷狗音乐。
 - 多步任务、带偏好的指令、恢复任务和不支持的工具环境沿用原处理流程。引导模式下，明确点名一个唯一可见控件可直接定位，仍由用户点击。
 - 实时听写按 30 毫秒读取音频，每 150 毫秒尝试增量识别。实际速度取决于设备、语速、软件启动时间和网络。
 - 用 node test/instant-sdk.mjs . 测试决策耗时。测试用真实 SDK 和本地模拟模型，比较同一请求生成相同工具参数的时间，不操作真实窗口，不计入语音输入、冷启动、授权和应用启动时间。
@@ -46,9 +54,9 @@
 - 右键浮窗开启「智能接管」。在其他窗口打字、点击、滚动，或在 450 毫秒内移动鼠标至少 36 像素，都会请求暂停。显示器配置变化也会暂停正在执行的任务。实时语音可以说「暂停」。正在读取模型时接管会取消本次发送。
 - 暂停时点「继续」或说「继续」恢复原会话。点「结束」、说「结束任务」或双击 Esc 可放弃任务。等待授权和回答时保留卡片，原有授权要求不变。任务停止不会关掉实时监听。
 - 「仅鼠标移动后 · 静止 1.5 秒自动继续」需要另行勾选。点击、打字、前台窗口切换、隐藏浮窗等情况会取消倒计时。静止时间只决定何时开始重连，模型响应另计。
-- 恢复会启动独立 SDK 进程。对 CUA 窗口输入，要求同一会话、应用与窗口最近 30 秒内有一次单独的界面读取或截图工具成功返回。恢复时先读取再行动，不能在同一次工具调用中读取后立刻点击。目标缺失、过期或不匹配会结束该次 SDK 执行并保留暂停状态。无法恢复原会话时不自动重放指令。
+- 恢复会启动独立 SDK 进程。对 agent-desktop 的窗口输入，要求同一会话、应用与窗口最近 30 秒内有一次单独的界面读取或截图成功返回。恢复时先 snapshot 再行动，不能在同一次工具调用中读取后立刻点击；引用过期（`STALE_REF`）要重新 snapshot。目标缺失、过期或不匹配会结束该次 SDK 执行并保留暂停状态。无法恢复原会话时不自动重放指令。
 - 鲸鱼菜单和图标显示任务状态。绿色表示执行中，橙色表示连接、检查、等待或暂停，红色表示异常。
-- 保护范围限于插件控制的执行进程及其 CUA 输入。它不比较屏幕像素，无法发现同一个窗口内的所有内容变化，不能撤回已派发的动作，也不拦截其他工具或外部独立进程。自动继续默认关闭。
+- 保护范围限于插件控制的执行进程及其 agent-desktop 输入。它不比较屏幕像素，无法发现同一个窗口内的所有内容变化，不能撤回已派发的动作，也不拦截其他工具或外部独立进程。自动继续默认关闭。
 
 ## 操作与引导
 
@@ -128,7 +136,7 @@ python -I -B pack-offline.py
 
 侧边栏底部多一个鲸鱼图标；点开是浮窗，右键是菜单（显示 / 隐藏 / 退出）。
 
-浮窗里的会话是**另一个会话**：它有自己的会话 id、自己的工具集（含 CUA 电脑操作），跑在独立的 session 目录 `~/.dsh/skydive-private/sessions` 下，和你正在聊的会话互不干扰。
+浮窗里的会话是**另一个会话**：它有自己的会话 id、自己的工具集（含 `desktop` 电脑操控，底层是 agent-desktop），跑在独立的 session 目录 `~/.dsh/skydive-private/sessions` 下，和你正在聊的会话互不干扰。
 
 ## 安装轻量版
 
@@ -176,7 +184,7 @@ dsh plugin --profile desktop add dsh-skydive-win
 
 - 子会话继承 `sandbox-policy: workspace-write`、`approval: ask`——**每次越界都要你在浮窗里点同意**。
 - 语音命令只在本机识别，音频不出设备；识别结果只用于上面那张表里的动作。
-- CUA 默认后台操作、不移动系统鼠标；要它真的动键鼠，走 `requireSystemInputApproval`（120 秒超时自动拒绝）。
+- `agent-desktop`（vercel-labs 的元素级执行器）只跑在 Windows，首次使用会在 `~/.dsh/skydive-private/agent-desktop` 建状态目录，可用 `AGENT_DESKTOP_HOME` 覆盖。snapshot 拿到 `@ref` 后按引用操作，默认走辅助功能动作、不移动系统鼠标；物理点击、拖动和悬停要 `--headed`，仍受 `requireSystemInputApproval` 约束（120 秒超时自动拒绝）。`STALE_REF` 说明界面变了要重新 snapshot，`PERM_DENIED` 先查该目录的 DACL。
 - 面板自己不做网络请求，也不落盘对话记录；会话 jsonl 在 `~/.dsh/skydive-private/sessions`。
 - 侧边栏入口的 RPC（`/skydive`）只接受 `owner` principal，网页端不会替你打开面板。
 - 排障日志：`~/.dsh/skydive-health.txt`（追加写、超过 8 KB 自动截断；记录 `panel-open` / `panel-exited` / `child-exit <code>` / `task-fail` / `integrity-reject` 等事件，出问题时把这几行贴出来即可）。

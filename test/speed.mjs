@@ -4,7 +4,7 @@
 //   & "$env:LOCALAPPDATA\Programs\DeepSeek Harness\DeepSeek Harness.exe" test/speed.mjs
 import {DesktopTask} from '../desktop.mjs'
 import {prepare} from '../config.mjs'
-import {appArguments, instantApp, policy} from '../instant.mjs'
+import {instantApp, policy} from '../instant.mjs'
 
 const choice=prepare(undefined)
 const marks={}
@@ -16,10 +16,9 @@ marks.spawn=t0
 const q=policy+'\n用户指令：打开记事本'
 const r0=now()
 const hit=instantApp(q)
-const args=appArguments(hit||'记事本')
 marks.instantDecision=now()-r0
 marks.instantHit=Boolean(hit)
-marks.instantArgsBytes=args.length
+marks.instantReply=hit||'(miss)'
 
 const finish=(code,note)=>{
   const total=now()-t0

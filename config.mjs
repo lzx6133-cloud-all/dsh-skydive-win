@@ -46,12 +46,10 @@ export function prepare(choice){
  patches.push({id:'session-persistence-jsonl',config:{root:join(work,'sessions')}},
   {id:'sandbox-policy',config:{mode:'workspace-write'}},{id:'approval',config:{policy:'ask'}},
   {id:'session-title-llm',disabled:true})
+ // ui-cua 开关仍然管整块：关掉就一个都不插。会话内不再有 cua 注册表，
+ // 因此 cua_run_code 自然消失，界面操作只走 skydive-desktop 的 desktop 工具。
  if(enabled)patches.push({insert:[{id:'skydive-observer',name:new URL('./observer.mjs',import.meta.url).href},
-   ...(cua?.config?.blockAnimations!==true&&existsSync(join(cli,'../../../dsh-cua-animations/native/bin/win32-x64/dsh-cua-animator.exe'))?
-    [{id:'skydive-preview',name:'@deepseek-ai/dsh-cua-animations',config:{timeoutMs:1200}}]:[]),
-   {id:'cua-provider-registry',name:'@deepseek-ai/dsh-computer-use'},
-   {id:'cua-windows',name:'@deepseek-ai/dsh-cua-windows',config:{blockSystemInput:cua?.config?.blockSystemInput!==false,requireSystemInputApproval:true,approvalTimeoutMs:120000,
-    inputGap:{activate:{quietForMs:750,maxWaitMs:2500,events:'all'},useSystemInput:{quietForMs:500,maxWaitMs:2000,events:'all'}}}}]})
+   {id:'skydive-desktop',name:new URL('./desktop-tool.mjs',import.meta.url).href}]})
  mkdirSync(work,{recursive:true})
  const patch=join(work,'panel.yml')
  writeFileSync(patch,yaml.dump(patches,{noRefs:true,lineWidth:-1}))

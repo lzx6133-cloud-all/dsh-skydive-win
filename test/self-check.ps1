@@ -6,6 +6,7 @@
 #   3) SenseVoice 模型存在且大小合理
 #   4) voice-pack.mjs 里的下载 URL / sha256 / 字节数可解析且资产可达
 #   5) 插件安装目录与 dev 目录关键文件哈希（不一致只 WARN）
+#   6) 操控层：agent-desktop 二进制可达、state_root_privacy 为真、desktop 工具已注册、面板补丁无 cua 残留
 # 用法：powershell -NoProfile -File test/self-check.ps1 [-InstalledDir <dir>] [-SkipNetwork]
 # 退出码：有 FAIL 时 1，否则 0（WARN 不影响退出码）。
 [CmdletBinding()]
@@ -84,7 +85,8 @@ try {
     if ($missing.Count) { Fail 'integrity-in-files' "integrity 清单不在 files 白名单：$($missing -join ', ')" }
     else { Pass 'integrity-in-files' "integrity 的 $($keys.Count) 个文件都在 files 白名单内" }
     if ($listed -notcontains 'panel.xaml') { Warn 'panel-in-files' 'panel.xaml 不在 files 白名单' }
-    else { Warn 'panel-integrity' 'panel.xaml 会被运行时解析（XamlReader），但不在 integrity.json 里' }
+    elseif ($keys -notcontains 'panel.xaml') { Warn 'panel-integrity' 'panel.xaml 未被 integrity.json 覆盖' }
+    else { Pass 'panel-integrity' "panel.xaml / whale.xaml 都在 integrity.json 里（共 $($keys.Count) 项）" }
   }
 } catch {
   Fail 'integrity-in-files' "校验失败：$($_.Exception.Message)"
@@ -190,6 +192,90 @@ if (-not (Test-Path -LiteralPath $InstalledDir)) {
     }
   } catch {
     Warn 'installed-version' "读不到已安装的 package.json：$($_.Exception.Message)"
+  }
+}
+
+# ---------- 6. 操控层（agent-desktop / desktop 工具） ----------
+# 一次 node 探测拿全部事实：二进制、--version、status.state_root_privacy、工具注册、panel.yml 残留。
+$probeCode = @'
+const [root] = process.argv.slice(1)
+const fs = await import('node:fs')
+const url = p => new URL('file:///' + root.replace(/\\/g, '/') + '/' + p).href
+const out = {binary: null, version: null, versionError: null, privacy: null, tool: null, toolError: null, patch: null}
+const ad = await import(url('agent-desktop.mjs')).catch(e => ({error: e}))
+if (ad.error) out.versionError = 'agent-desktop.mjs 导入失败：' + (ad.error.message || ad.error)
+else {
+  out.binary = (typeof ad.binary === 'function' && ad.binary()) || null
+  if (!out.binary) out.versionError = 'binary() 返回空（没装 agent-desktop？）'
+  else {
+    try {
+      const v = await ad.run(['--version'], {timeoutMs: 15000})
+      out.version = v.ok ? String((v.data && v.data.version) || v.stdout || '').replace(/\s+/g, ' ').trim() : null
+      if (!out.version) out.versionError = v.error ? v.error.code + ': ' + v.error.message : '--version 输出为空'
+      const s = await ad.run(['status'], {timeoutMs: 20000})
+      out.privacy = s.ok ? (s.data && s.data.state_root_privacy) || null : {ok: false, error: s.error}
+      if (!out.privacy) out.privacy = {ok: false, error: s.error || 'status 没给 state_root_privacy'}
+    } catch (e) { out.versionError = String((e && e.message) || e) }
+  }
+}
+try {
+  const mod = await import(url('desktop-tool.mjs'))
+  const seen = []
+  const ctx = {tools: {register: s => (seen.push(s), () => {}), add: s => (seen.push(s), () => {})}, on: () => () => {}}
+  const apply = mod.apply || mod.install || mod.register
+  if (typeof apply === 'function') await apply(ctx)
+  const def = seen.find(s => s && s.name === 'desktop')
+  if (def) {
+    const props = (def.parameters && (def.parameters.properties || def.parameters)) || {}
+    out.tool = {name: 'desktop', actions: ((props.action && props.action.enum) || []).length}
+  } else out.toolError = '注册表里没有 desktop（拿到：' + seen.map(s => s && s.name).join(',') + '）'
+} catch (e) { out.toolError = String((e && e.message) || e) }
+try {
+  const panel = String(process.env.USERPROFILE) + '\\.dsh\\skydive-private\\panel.yml'
+  if (fs.existsSync(panel)) {
+    const text = fs.readFileSync(panel, 'utf8')
+    out.patch = {hasDesktop: /skydive-desktop/.test(text), cua: (text.match(/@deepseek-ai\/dsh-[a-z0-9-]*(?:cua|computer-use)[a-z0-9-]*/gi) || []).length}
+  }
+} catch {}
+console.log(JSON.stringify(out))
+'@
+$probeRaw = & node --input-type=module -e $probeCode $root 2>&1 | Out-String
+$probeJson = ($probeRaw -split "`n" | Where-Object { $_.Trim().StartsWith('{') } | Select-Object -Last 1)
+$probe = $null
+try { if ($probeJson) { $probe = $probeJson | ConvertFrom-Json } } catch { $probe = $null }
+
+if (-not $probe) {
+  Fail 'desktop-probe' "操控层探测没有输出 JSON：$($probeRaw.Trim())"
+} else {
+  if ($probe.binary -and $probe.version -match 'agent-desktop\s+\d') {
+    Pass 'desktop-binary' "$($probe.version) @ $($probe.binary)"
+  } elseif ($probe.binary) {
+    Fail 'desktop-binary' "二进制在 $($probe.binary)，但 --version 不认：$($probe.versionError)"
+  } else {
+    Fail 'desktop-binary' "找不到 agent-desktop 二进制（设 SKYDI_AGENT_DESKTOP）：$($probe.versionError)"
+  }
+  if ($probe.privacy -and $probe.privacy.ok -eq $true) {
+    Pass 'desktop-privacy' 'status.state_root_privacy.ok = true'
+  } elseif ($probe.privacy) {
+    Fail 'desktop-privacy' "state_root_privacy 不是 ok：$(($probe.privacy | ConvertTo-Json -Compress -Depth 6))"
+  } else {
+    Fail 'desktop-privacy' '拿不到 status.state_root_privacy（适配器没返回）'
+  }
+  if ($probe.tool -and $probe.tool.name -eq 'desktop') {
+    Pass 'desktop-tool' "desktop 工具已注册，action 枚举 $($probe.tool.actions) 个"
+  } else {
+    Fail 'desktop-tool' "desktop 工具没注册：$($probe.toolError)"
+  }
+  if ($probe.patch) {
+    if ($probe.patch.cua -gt 0) {
+      Fail 'cua-residue' "panel.yml 里还有 $($probe.patch.cua) 处 cua 插件引用"
+    } elseif (-not $probe.patch.hasDesktop) {
+      Fail 'cua-residue' 'panel.yml 里没有 skydive-desktop（浮窗子进程还在用旧注册表？）'
+    } else {
+      Pass 'cua-residue' 'panel.yml 只插 skydive-desktop，无 cua 插件'
+    }
+  } else {
+    Warn 'cua-residue' '还没有 panel.yml（客户端里没打开过浮窗），跳过残留检查'
   }
 }
 

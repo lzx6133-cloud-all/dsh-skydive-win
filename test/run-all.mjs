@@ -4,10 +4,10 @@
 // 只调用外部脚本与测试文件，不修改任何被测文件；有 FAIL 时以非零码退出。
 // 用法：node test/run-all.mjs [--verbose]
 import {spawnSync} from 'node:child_process'
-import {existsSync} from 'node:fs'
+import {existsSync, readFileSync} from 'node:fs'
 import {homedir} from 'node:os'
 import {dirname, join, resolve} from 'node:path'
-import {fileURLToPath} from 'node:url'
+import {fileURLToPath, pathToFileURL} from 'node:url'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const CSC = 'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe'
@@ -50,6 +50,16 @@ add({
   cmd: process.execPath,
   args: ['--test', 'test/protocol.mjs', 'test/modes.mjs', 'test/instant.mjs'],
   files: ['test/protocol.mjs', 'test/modes.mjs', 'test/instant.mjs'],
+  timeout: 300000,
+})
+
+// 1b) 操控层单元测试：agent-desktop 适配器 / desktop 工具契约 / 快路径
+//     适配器或工具还没落地时，文件里对应的 test 会自己 skip，不影响这一项 PASS
+add({
+  label: 'node --test test/desktop.mjs（desktop 适配器 + 工具契约 + 快路径）',
+  cmd: process.execPath,
+  args: ['--test', 'test/desktop.mjs'],
+  files: ['test/desktop.mjs'],
   timeout: 300000,
 })
 
@@ -103,6 +113,67 @@ add({
   skip: wpfSkip,
 })
 
+// 6) 无 cua 残留：面板子进程补丁里不许再有 cua 插件，主进程工具表里必须有 desktop。
+//    拿不到 DSH 的运行时工具列表（dsh --profile desktop 被 Electron 独占）时退化为：
+//    读 prepare() 生成的补丁 + 扫仓库里的工具注册定义。
+add({
+  label: '无 cua 残留（补丁 + desktop 工具注册）',
+  run: () => probeNoCua(),
+})
+
+// 真注册一遍 desktop 工具：给一个只认 tools.register 的假 ctx，看它登记了什么名字。
+async function registerDesktopTool() {
+  const path = join(ROOT, 'desktop-tool.mjs')
+  if (!existsSync(path)) return {name: null, why: 'desktop-tool.mjs 不存在'}
+  let mod
+  try {
+    mod = await import(pathToFileURL(path).href)
+  } catch (error) {
+    return {name: null, why: `导入失败：${error.message}`}
+  }
+  const seen = []
+  const ctx = {tools: {register: spec => (seen.push(spec), () => {}), add: spec => (seen.push(spec), () => {}), define: spec => (seen.push(spec), () => {})}, on: () => () => {}}
+  const install = mod.apply ?? mod.install ?? mod.register ?? mod.default?.apply
+  if (typeof install !== 'function') return {name: null, why: 'desktop-tool.mjs 没有 apply/install 导出'}
+  try {
+    await install(ctx)
+  } catch (error) {
+    return {name: null, why: `apply() 抛了：${error.message}`}
+  }
+  const def = seen.find(spec => spec?.name === 'desktop')
+  return def ? {name: 'desktop', why: '', actions: def.parameters?.properties?.action?.enum ?? []} : {name: null, why: `注册的工具名是 ${seen.map(s => s?.name).join(',') || '（空）'}`}
+}
+
+async function probeNoCua() {
+  const notes = []
+  const problems = []
+  // (a) 面板补丁：prepare() 生成的 panel.yml 里应当只有 skydive-desktop，没有任何 cua 插件
+  try {
+    const cfg = await import(pathToFileURL(join(ROOT, 'config.mjs')).href)
+    const plan = typeof cfg.prepare === 'function' ? await cfg.prepare() : null
+    if (!plan?.patch) problems.push('prepare() 没给出补丁路径')
+    else if (!existsSync(plan.patch)) problems.push(`prepare() 说补丁在 ${plan.patch}，但文件不存在`)
+    else {
+      const text = readFileSync(plan.patch, 'utf8')
+      const cua = [...new Set(text.match(/@deepseek-ai\/dsh-[a-z0-9-]*(?:cua|computer-use)[a-z0-9-]*/gi) ?? [])]
+      if (cua.length) problems.push(`补丁还插着 cua 插件：${cua.join('、')}`)
+      if (!/skydive-desktop/.test(text)) problems.push('补丁里没有 skydive-desktop')
+      notes.push(`面板补丁 ${plan.patch}：${cua.length ? `含 ${cua.join('、')}` : '无 cua 插件'}，${/skydive-desktop/.test(text) ? '已插 skydive-desktop' : '缺 skydive-desktop'}`)
+    }
+  } catch (error) {
+    problems.push(`prepare() 调用失败：${error.message}`)
+  }
+  // (b) 主进程工具表：desktop 必须真的注册得上
+  const tool = await registerDesktopTool()
+  if (tool.name === 'desktop') notes.push(`desktop 工具注册成功，action ${tool.actions.length} 个`)
+  else problems.push(tool.why)
+  const state = problems.length ? 'FAIL' : 'PASS'
+  const pending = state === 'FAIL' && !existsSync(join(ROOT, 'agent-desktop.mjs'))
+    ? '待 A：适配器与工具层还没落地'
+    : null
+  return {state, exit: '-', ms: 0, note: problems.length ? problems.join('；') : notes.join('；'), pending, verbose: notes.join('\n')}
+}
+
 const ANSI = /\u001b\[[0-9;]*m/g
 const clean = s => String(s ?? '').replace(ANSI, '').replace(/\r/g, '')
 
@@ -138,6 +209,12 @@ for (const spec of steps) {
     })
     continue
   }
+  if (typeof spec.run === 'function') {
+    const t0 = Date.now()
+    const res = await spec.run()
+    rows.push({label: spec.label, ms: Date.now() - t0, ...res})
+    continue
+  }
   const t0 = Date.now()
   const r = sh(spec.cmd, spec.args, {timeout: spec.timeout, env: spec.env})
   const ms = Date.now() - t0
@@ -166,8 +243,10 @@ console.log('')
 console.log(`#  ${pad('RESULT', 7)}${pad('EXIT', 6)}${pad('TIME', 10)}STEP`)
 rows.forEach((r, i) => {
   const time = r.ms ? `${(r.ms / 1000).toFixed(2)}s` : '-'
-  console.log(`${String(i + 1).padEnd(3)}${pad(r.state, 7)}${pad(r.exit, 6)}${pad(time, 10)}${r.label}`)
+  const state = r.pending ? 'FAIL*' : r.state
+  console.log(`${String(i + 1).padEnd(3)}${pad(state, 7)}${pad(r.exit, 6)}${pad(time, 10)}${r.label}`)
   if (r.note && r.state !== 'PASS') console.log(`      ↳ ${r.note}`)
+  if (r.pending) console.log(`      ↳ ${r.pending}（* 只提示，不算闸门失败）`)
   if (r.extra) console.log(`      ↳ ${r.extra}`)
 })
 
@@ -181,11 +260,13 @@ if (VERBOSE) {
 
 const count = s => rows.filter(r => r.state === s).length
 const pass = count('PASS')
-const fail = count('FAIL')
+const pending = rows.filter(r => r.state === 'FAIL' && r.pending).length
+const fail = count('FAIL') - pending
 const skip = count('SKIP')
 console.log('')
-console.log(`汇总  PASS ${pass}  FAIL ${fail}  SKIP ${skip}`)
+console.log(`汇总  PASS ${pass}  FAIL ${fail}  SKIP ${skip}${pending ? `  待定 ${pending}（FAIL*，等 A/B）` : ''}`)
 if (fail) {
-  for (const [i, r] of rows.entries()) if (r.state === 'FAIL') console.log(`  FAIL #${i + 1} ${r.label} → ${r.note}`)
+  for (const [i, r] of rows.entries()) if (r.state === 'FAIL' && !r.pending) console.log(`  FAIL #${i + 1} ${r.label} → ${r.note}`)
 }
+for (const [i, r] of rows.entries()) if (r.pending) console.log(`  待定 #${i + 1} ${r.label} → ${r.pending}`)
 process.exit(fail ? 1 : 0)

@@ -2,6 +2,9 @@
 import {installInstant} from './instant.mjs'
 import {randomUUID} from 'node:crypto'
 const labels={click:'点击',drag:'拖动',mouseMove:'移动指针',scroll:'滚动',pressKey:'按键',typeText:'输入文本',paste:'粘贴',setValue:'填写内容',activate:'激活窗口',show:'显示窗口',launchApp:'启动应用',screenshot:'截取窗口',getScreenshot:'截取窗口',getAXState:'读取界面',getState:'查看桌面',windows:'查看窗口',apps:'查看应用'}
+// agent-desktop 的动作表：面板每一步都要有中文名和应用名，否则只剩一行“操控电脑”。
+const desktopLabels={status:'查看状态',list_apps:'查看应用',list_windows:'查看窗口',snapshot:'查看界面',find:'查找控件',click:'点击控件',double_click:'双击控件',type:'输入文本',key:'按键',scroll:'滚动',launch:'启动应用',focus:'激活窗口',screenshot:'截取窗口',raw:'操作电脑'}
+const desktopRead=new Set(['status','list_apps','list_windows','snapshot','find','screenshot'])
 // cordis 的服务必须先声明 inject，直接读 ctx.sessionController 会抛 "cannot get property without inject"；
 // 但 SDK 精简 profile 未必提供该服务，inject 不满足会让整个插件不 apply（连 cua 事件都停）。
 // 所以这里不声明 inject，全部用 ctx.get() 试探，取不到再走 SDK server 认的解析钩子。
@@ -28,8 +31,18 @@ export function observe(ctx,write){
   const agents=new Map()
   ctx.on('agent/created',({agent})=>{if(agent?.id)agents.set(agent.id,agent)})
   ctx.on('agent/disposed',({agent})=>{if(agent&&agents.get(agent.id)===agent)agents.delete(agent.id)})
-  const liveIds=[]
+ const liveIds=[]
   try{ctx.on('session/event',(session,event)=>{const id=String(session?.id||'');if(id&&!liveIds.includes(id))liveIds.unshift(id);if(liveIds.length>4)liveIds.pop();void event})}catch{}
+  // cua 退场后 operation-submit 不再触发，步骤名改从会话的 tool/call 里取。
+  try{ctx.on('session/event',(session,event)=>{
+   if(event?.type!=='tool/call'||String(event.data?.name||'')!=='desktop')return
+   let args=event.data?.arguments
+   if(typeof args==='string')try{args=JSON.parse(args)}catch{args=null}
+   const action=String(args?.action||'').toLowerCase()
+   if(!action)return
+   const app=String(args?.app||'').replace(/[\u0000-\u001f]/g,'').slice(0,36)
+   write({sessionId:String(session?.id||''),app,label:desktopLabels[action]||'操控电脑',icon:desktopRead.has(action)?'screen':'click'})
+  })}catch{}
   const findAgent=async(sid,trace)=>{
    if(agents.has(sid))return agents.get(sid)
    for(const candidate of [sid]){

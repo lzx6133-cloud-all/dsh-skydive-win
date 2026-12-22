@@ -6,19 +6,21 @@ import {policy} from './instant.mjs'
 // 提示词超过这个时间没有任何事件，就认为模型或连接卡死，主动收尾，避免浮窗永远停在“正在处理…”。
 const PROMPT_TIMEOUT=Number(process.env.SKYDIVE_PROMPT_TIMEOUT_MS)||600000
 const MAX_REPLY=4000
-// Only pass fixed action labels to the panel. Code, file paths and typed values stay private.
+// agent-desktop 的动作是固定枚举，直接把动作名翻成界面用语。
+// 只外传动作类别，目标、输入内容、窗口标题都留在本地。
+const DESKTOP_ACTIONS={status:'查看桌面',list:'列出窗口',windows:'列出窗口',apps:'列出应用',listwindows:'列出窗口',listapps:'列出应用',listdisplays:'查看显示器',listsurfaces:'查看界面',snapshot:'查看界面',find:'查找控件',get:'读取控件',is:'检查控件',screenshot:'截取窗口',click:'点击控件',doubleclick:'双击控件',tripleclick:'三击控件',rightclick:'右键菜单',type:'输入文本',setvalue:'填写内容',clear:'清空内容',paste:'粘贴',key:'按键',keys:'按键',press:'按键',keydown:'按住按键',keyup:'松开按键',scroll:'滚动',scrollto:'滚动到控件',mousewheel:'滚动滚轮',drag:'拖动',mousemove:'移动鼠标',mouseclick:'点击鼠标',mousedown:'按下鼠标',mouseup:'松开鼠标',hover:'悬停',focus:'聚焦控件',select:'选择选项',toggle:'切换勾选',check:'勾选',uncheck:'取消勾选',expand:'展开',collapse:'收起',launch:'启动应用',open:'启动应用',closeapp:'关闭应用',focuswindow:'切换到窗口',resize:'调整窗口',move:'移动窗口',minimize:'最小化',maximize:'最大化',restore:'还原窗口',wait:'等待界面',clipboardget:'查看剪贴板',clipboardset:'写入剪贴板',clipboardclear:'清空剪贴板',batch:'批量操作',raw:'原样调用'}
+// 只读动作走“眼睛”图标，其余动作用点击图标。
+const DESKTOP_READ=new Set(['status','list','windows','apps','listwindows','listapps','listdisplays','listsurfaces','snapshot','find','get','is','screenshot','wait'])
 export function activity(data){
  const name=String(data.name||'')
- if(name.startsWith('cua')){
+ if(name==='desktop'){
   let args=data.arguments
   if(typeof args==='string')try{args=JSON.parse(args)}catch{args=null}
-  const code=typeof args?.code==='string'?args.code:''
-  const labels={click:'点击控件',drag:'拖动',scroll:'滚动',pressKey:'按键',typeText:'输入文本',setValue:'填写内容',paste:'粘贴',getAXState:'查看界面',getScreenshot:'截取窗口',getApp:'定位应用',getState:'查看桌面'}
-  const steps=[]
-  for(const [,method] of code.matchAll(/\.(\w+)\s*\(/g)){
-   if(Object.hasOwn(labels,method)&&!steps.includes(labels[method]))steps.push(labels[method])
-  }
-  return {icon:steps.includes('点击控件')?'click':'screen',label:steps.slice(-3).join(' · ')||'操作电脑'}
+  // action 优先；argv 只是兜底，两者都不会外传。
+  const raw=typeof args?.action==='string'?args.action:Array.isArray(args?.argv)?String(args.argv[0]||''):''
+  const action=raw.toLowerCase().replace(/[\s_-]/g,'')
+  const known=Object.hasOwn(DESKTOP_ACTIONS,action)
+  return {icon:DESKTOP_READ.has(action)?'screen':known?'click':'tool',label:known?DESKTOP_ACTIONS[action]:'操作电脑'}
  }
  const labels={ask_user_question:'等待回答',read:'读取文件',write:'写入文件',edit:'编辑文件',bash:'运行命令',apply_patch:'修改文件',search:'搜索'}
  return {icon:'tool',label:Object.hasOwn(labels,name)?labels[name]:'调用 '+name.slice(0,34)}
@@ -73,7 +75,7 @@ export class DesktopTask{
  }
  state(status=this.status){
   this.status=status
-  this.post({kind:'state',sid:this.sid,runId:this.runId,revision:++this.revision,phase:this.phase,autoAllowed:this.paused&&!!this.autoAllowed,model:[this.choice?.model,this.choice?.reasoningEffort].filter(Boolean).join(' / '),title:'电脑操作',busy:!!this.busy,status,reply:this.reply,steps:this.steps,history:this.history.map(({number,label,outcome,elapsed})=>({number,label,outcome,elapsed})),activity:[...this.inflight.values()].at(-1),finished:this.finished===true})
+  this.post({kind:'state',sid:this.sid,runId:this.runId,revision:++this.revision,phase:this.phase,autoAllowed:this.paused&&!!this.autoAllowed,model:[this.choice?.model,this.choice?.reasoningEffort].filter(Boolean).join(' / '),title:'操控电脑',busy:!!this.busy,status,reply:this.reply,steps:this.steps,history:this.history.map(({number,label,outcome,elapsed})=>({number,label,outcome,elapsed})),activity:[...this.inflight.values()].at(-1),finished:this.finished===true})
  }
  write(obj){
   if(this.child?.stdin.writable)this.child.stdin.write(JSON.stringify({jsonrpc:'2.0',...obj})+'\n')
@@ -227,7 +229,7 @@ export class DesktopTask{
   const profile=process.env.SKYDIVE_PROFILE||'sdk'
   const p=this.child=spawn(node,[cli,'--profile',profile,'--patch',patch],{cwd,windowsHide:true,stdio:['pipe','pipe','pipe','ipc'],env:{...nodeEnv,SKYDIVE_RECHECK:this.recheck?'1':'0'}})
   p.on('message',message=>this.onMessage(message,p))
-  const fail=()=>{if(this.child===p)this.fail('电脑操作服务连接失败，请核对模型和插件配置。')}
+  const fail=()=>{if(this.child===p)this.fail('操控电脑服务（agent-desktop）连接失败，请核对模型和插件配置。')}
   p.on('error',fail)
   p.on('exit',code=>{
    if(this.child===p&&code===78&&this.recheck&&this.pause('stale'))return
@@ -290,7 +292,7 @@ export class DesktopTask{
     }
     this.state(paused?'已暂停':this.turnError?'执行失败':'就绪');return
    }
-  }catch{this.fail('电脑操作协议解析失败')}
+  }catch{this.fail('操控电脑协议解析失败')}
  }
  send(text,model=this.choice,recheck=false){
   if(model){
@@ -304,7 +306,7 @@ export class DesktopTask{
   if(!recheck){this.history=[];this.historySeq=0}
   this.turnError=false;this.finished=false;this.steps=0
   this.busy=true;this.reply='';this.text=text
-  this.state(this.ready?'正在处理…':'正在连接电脑操作服务…')
+  this.state(this.ready?'正在处理…':'正在连接操控电脑服务…')
   try{if(!this.child)this.start();else if(!this.warming)this.prompt()}catch(e){this.fail(e.message)}
  }
  prompt(){
@@ -315,7 +317,7 @@ export class DesktopTask{
   this.prompted=true
   this.state('正在处理…')
   this.arm()
-  const check=this.recheck?'\n用户刚刚接管，现在要求恢复。旧画面和坐标全部失效。先单独调用 cua_run_code 读取目标窗口的辅助功能树或截图，等待读取成功后再调用下一次工具。每个目标窗口均须重新观察，切换后重新读取。请核实进度，不得重复已完成的操作。只用 CUA 操作界面，目标不明或涉及外发、覆盖、付款等操作时先询问。':''
+  const check=this.recheck?'\n用户刚刚接管，现在要求恢复。旧画面、旧 ref 和旧坐标全部失效。先单独调用 desktop 的 snapshot 动作读取目标窗口的界面树或截图，确认成功后再调用下一次工具；遇到 STALE_REF 要重新 snapshot。每个目标窗口都要重新观察，切换窗口后重新读取。请核实进度，不得重复已完成的操作。只用 desktop 操作界面，目标不明或涉及外发、覆盖、付款等操作时先询问。':''
   this.rpc('prompt','session/prompt',{sessionId:this.sid,contentBlocks:[{type:'text',text:policy+check+'\n用户指令：'+this.text}]})
  }
  receive({id,method,params:p}){
@@ -359,13 +361,15 @@ export class DesktopTask{
   const req=this.questions[0]
   if(!req){this.state('正在处理…');return}
   const q=req.items[req.answers.length], intent=q.intent
-  const app=q.id==='cua-app-access'&&intent?.kind==='approval'
-  const system=q.id==='cua-system-input'&&intent?.kind==='approval'
-  const notice=q.id==='cua-first-use'&&q.options?.[0]?.label==='Got it'
+  // 提问 id 由宿主按“-app-access / -system-input / -first-use”后缀命名，这里只按后缀归类。
+  const qid=String(q.id||'')
+  const app=qid.endsWith('-app-access')&&intent?.kind==='approval'
+  const system=qid.endsWith('-system-input')&&intent?.kind==='approval'
+  const notice=qid.endsWith('-first-use')&&(q.options?.[0]?.label==='Got it'||q.options?.[0]?.label==='知道了')
   const secure=req.approval||intent?.kind==='approval'||notice
   req.token=randomUUID();req.secure=secure;req.notice=notice
   const name=intent?.subject?.name
-  const title=notice?'电脑操作说明':app&&name?'允许控制「'+name+'」吗？':system?'允许使用系统鼠标和键盘吗？':req.approval?'允许调用 '+q.question+' 吗？':q.question
+  const title=notice?'操控电脑说明':app&&name?'允许控制「'+name+'」吗？':system?'允许使用系统鼠标和键盘吗？':req.approval?'允许调用 '+q.question+' 吗？':q.question
   const detail=notice?'助手会在访问应用前请求授权，优先在后台操作。可随时点停止按钮中断。':app?'本次会话中可启动、读取、截图和操作该应用。屏幕内容可能发送给当前模型。':intent?.display?.detail?.zh||q.detail||''
   this.state(secure?'需要你确认':'需要你回答')
   const icon=app&&typeof intent.subject?.icon==='string'&&intent.subject.icon.length<150000&&intent.subject.icon.startsWith('data:image/png;base64,')?intent.subject.icon:undefined

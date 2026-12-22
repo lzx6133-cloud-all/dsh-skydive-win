@@ -174,7 +174,7 @@ test('history matches parallel calls, masks arguments, bounds rows and keeps par
  const call=(callId,name)=>event('tool/call',{callId,name,arguments:{code:'app.typeText("private text")'}})
  const result=(id,isError)=>event('tool/result',{message:{source:{callId:id},isError,content:'private result'}})
  const rows=()=>posted.at(-1).history
- call('a','cua_run_code')
+ call('a','desktop')
  const first=rows()
  task.operation({sessionId:task.sid,app:'private title',label:'点击控件',icon:'click'})
  call('b','private tool')
@@ -211,7 +211,7 @@ test('activity stays local to this turn and takeover ignores late events',()=>{
  const child=task.child
  let killed=false
  child.kill=()=>{killed=true}
- const event={method:'session.event',params:{sessionId:task.sid,event:{type:'tool/call',data:{callId:'a',name:'cua_run_code',arguments:JSON.stringify({code:'app.click(1);app.typeText("secret")'})}}}}
+ const event={method:'session.event',params:{sessionId:task.sid,event:{type:'tool/call',data:{callId:'a',name:'desktop',arguments:JSON.stringify({action:'click',app:'secret app',target:'@e1'})}}}}
  task.receive(event)
  assert.equal(posted.at(-1).activity.icon,'click')
  assert.ok(!JSON.stringify(posted).includes('secret'))

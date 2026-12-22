@@ -1,93 +1,124 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {installInstant,policy,instantApp,appArguments,rememberApp} from '../instant.mjs'
+import {installInstant,instantApp,instantReply,openApp,policy,rememberApp,forgetApp} from '../instant.mjs'
 
 const input=text=>policy+'\n用户指令：'+text
-const tools=[{name:'cua_run_code',parameters:{properties:{code:{type:'string'}}}}]
-function harness(){
+const ok=(data={})=>({ok:true,data,elapsedMs:0})
+const bad=code=>({ok:false,data:null,error:{code,message:code},elapsedMs:0})
+const app=String.fromCharCode(0x5fae,0x4fe1)
+const user={role:'user',source:{kind:'user'},id:'u',content:[{type:'text',text:input('打开微信')}]}
+
+// 适配器被桩住：record 记录调用顺序，用来断言快路径没有越过缓存或重复枚举。
+function stub(handlers={}){
+ const calls=[]
+ const api={
+  listApps:async options=>{calls.push(['listApps',null,options]);return (handlers.listApps||(()=>ok({count:0,apps:[]})))()},
+  focus:async(name,options)=>{calls.push(['focus',name,options]);return (handlers.focus||(()=>bad('APP_NOT_FOUND')))(name)},
+  launch:async(name,options)=>{calls.push(['launch',name,options]);return (handlers.launch||(()=>ok({app:name})))()}
+ }
+ return {api,calls,names:()=>calls.map(c=>c[0])}
+}
+function harness(api){
  let route
- installInstant({on:(type,fn)=>{assert.equal(type,'llm/stream');route=fn}})
+ installInstant({on:(type,fn)=>{assert.equal(type,'llm/stream');route=fn}},api)
  return async (messages,extra={})=>{
   const chunks=[]
-  for await(const part of route({messages,tools,sessionId:'one',...extra},async function*(){yield {fallback:true}}))chunks.push(part)
-  return chunks.find(c=>c.block)?.block
+  for await(const part of route({messages,sessionId:'one',...extra},async function*(){yield {fallback:true}}))chunks.push(part)
+  return {chunks,block:chunks.find(c=>c.block)?.block,text:chunks.find(c=>c.type==='text-delta')?.text}
  }
 }
-const user={role:'user',source:{kind:'user'},id:'u',content:[{type:'text',text:input('打开微信')}]}
+const silent=()=>{
+ const {api,calls}=stub({listApps:()=>{throw Error('adapter must not run')}})
+ return {api,calls}
+}
+
 test('instant commands are restricted to standalone app names from a fresh user message',async()=>{
  for(const text of ['打开微信发送消息','不对打开微信','打开微信然后点击','先打开微信','打开 微信','打开微信\n请退出','打开程序.exe','打开微信。删除'])assert.equal(instantApp(input(text)),undefined)
- assert.equal(instantApp(input('帮我打开微信！')),'微信')
+ assert.equal(instantApp(input('帮我打开微信！')),app)
  assert.equal(instantApp(input('打开chrome')),'Chrome')
- assert.throws(()=>appArguments('other'))
- const route=harness()
- for(const messages of [[{...user,source:{kind:'runtime-context'}}],[{...user,role:'assistant'}],[user,{role:'user',source:{kind:'other'}}],[{...user,content:[...user.content,...user.content]}]])assert.equal(await route(messages),undefined)
- assert.equal(await route([user],{tools:[]}),undefined)
- assert.equal(await route([user],{signal:AbortSignal.abort()}),undefined)
-})
-test('SDK handles a denial once and associates the result with its own tool ID',async()=>{
- const route=harness()
- const block=await route([user,{role:'user',source:{kind:'time-context'}}])
- assert.equal(block.name,'cua_run_code')
- assert.equal(block.arguments,appArguments('微信'))
- const answer={role:'tool',toolCallId:block.id,isError:true,content:[{type:'text',text:'SKY_DISPATCHED'}]}
- assert.equal(await route([answer],{sessionId:'other'}),undefined)
- assert.equal(await route([{...answer,toolCallId:'old'}]),undefined)
- assert.match((await route([answer])).text,/未完成/)
- assert.equal(await route([answer]),undefined)
-})
-test('fixed programs use only a unique matching app through CUA, with no input or clicks',async()=>{
- const AsyncFunction=Object.getPrototypeOf(async()=>{}).constructor
- const run=new AsyncFunction('cua','inspect',JSON.parse(appArguments('微信')).code)
- const item={displayName:'微信',id:'example'}
- const events=[]
- const cua={listApps:async()=>[],findApps:async()=>[item,item],getApp:async id=>{
-  events.push(id);return {activate:async()=>({dispatched:true})}
- }}
- await run(cua,s=>events.push(s))
- assert.deepEqual(events,['SKY_AMBIGUOUS'])
- events.length=0
- cua.findApps=async()=>[{displayName:'微信读书'},item]
- await run(cua,s=>events.push(s))
- assert.deepEqual(events,['example','SKY_ID example','SKY_DISPATCHED'])
- events.length=0
- cua.getApp=async()=>{events.push('denied');throw Error('denied')}
- await run(cua,s=>events.push(s))
- assert.deepEqual(events,['denied','SKY_NO_ACCESS'])
- events.length=0
- // Focus is refused while the host still sees recent input; the window is
- // restored in the background instead and the reply says so.
- cua.getApp=async id=>{events.push(id);return {
-  activate:async()=>{throw Error('USER_ACTIVE')},
-  show:async()=>({windowId:'w1'})
- }}
- await run(cua,s=>events.push(s))
- assert.deepEqual(events,['example','SKY_ID example','SKY_BACKGROUND'])
- events.length=0
- cua.getApp=async id=>{events.push(id);return {
-  activate:async()=>{throw Error('USER_ACTIVE')},
-  show:async()=>{throw Error('no window')}
- }}
- await run(cua,s=>events.push(s))
- assert.deepEqual(events,['example','SKY_ID example','SKY_UNCONFIRMED'])
+ assert.equal(instantApp(input('切到记事本')),'记事本')
+ assert.equal(instantApp('打开微信'),undefined)
+ const {api,calls}=silent()
+ const route=harness(api)
+ for(const messages of [[{...user,source:{kind:'runtime-context'}}],[{...user,role:'assistant'}],[user,{role:'user',source:{kind:'other'}}],[{...user,content:[...user.content,...user.content]}],[{...user,id:undefined}]])
+  assert.equal((await route(messages)).block,undefined)
+ assert.equal((await route([user],{signal:AbortSignal.abort()})).block,undefined)
+ assert.deepEqual(calls,[])
 })
 
-test('a remembered handle skips app discovery on the next identical command',async()=>{
- const AsyncFunction=Object.getPrototypeOf(async()=>{}).constructor
- const app=String.fromCharCode(0x5fae,0x4fe1)
- const item={displayName:app,id:'example',identity:'win-42'}
- let listed=0,searched=0,got=[]
- const cua={
-  listApps:async()=>{listed++;return []},
-  findApps:async()=>{searched++;return [item]},
-  getApp:async id=>{got.push(id);return {activate:async()=>({dispatched:true})}}
- }
- rememberApp(app,'win-42')
- const run=new AsyncFunction('cua','inspect',JSON.parse(appArguments(app)).code)
- const events=[]
- await run(cua,s=>events.push(s))
- // 命中缓存时既不枚举应用，也不再回写 SKY_ID。
- assert.equal(listed,0)
- assert.equal(searched,0)
- assert.deepEqual(got,['win-42'])
- assert.deepEqual(events,['SKY_DISPATCHED'])
+test('a running app is switched to in-process, without a model round trip or a launch',async()=>{
+ const {api,calls}=stub({listApps:()=>ok({count:1,apps:[{name:'Weixin.exe',pid:7}]}),focus:()=>ok({focused:{id:'w1'}})})
+ const out=await harness(api)([user,{role:'user',source:{kind:'time-context'}}])
+ assert.equal(out.block.type,'text')
+ assert.equal(out.text,'已切到'+app+'。')
+ assert.equal(out.chunks.some(c=>c.type==='tool-call-delta'),false)
+ assert.deepEqual(calls,[['listApps',null,undefined],['focus','Weixin.exe',{headed:true}]])
+})
+
+test('a closed app is launched once and the reply says it was requested',async()=>{
+ forgetApp(app) // 上一条用例把 Weixin.exe 缓存了下来
+ const {api,calls}=stub({})
+ const out=await harness(api)([user])
+ assert.equal(out.text,'已请求打开'+app+'。')
+ assert.deepEqual(calls,[['listApps',null,undefined],['launch',app,{activate:true,headed:true,timeoutMs:20000}]])
+})
+
+test('a denied launch reports the missing permission instead of pretending success',async()=>{
+ const {api,calls}=stub({launch:()=>bad('PERM_DENIED')})
+ const out=await harness(api)([user])
+ assert.match(out.text,/授权/)
+ assert.equal(calls.filter(c=>c[0]==='launch').length,3)
+ assert.equal(out.chunks.some(c=>c.type==='tool-call-delta'),false)
+})
+
+test('two running instances are ambiguous and nothing is launched',async()=>{
+ const {api,calls}=stub({listApps:()=>ok({count:2,apps:[{name:'WeChat.exe'},{name:'Weixin.exe'}]}),focus:()=>ok({focused:{id:'w1'}})})
+ const out=await harness(api)([user])
+ assert.equal(out.text,'未找到唯一匹配的应用，请指定完整名称。')
+ assert.deepEqual(calls.map(c=>c[0]),['listApps'])
+})
+
+test('an unexpected failure is reported as unconfirmed, never thrown',async()=>{
+ const {api}=stub({listApps:()=>ok({apps:[{name:'chrome.exe'}]}),focus:()=>bad('APP_NOT_FOUND'),launch:()=>bad('LAUNCH_FAILED')})
+ const out=await harness(api)([{...user,content:[{type:'text',text:input('打开Chrome')}]}])
+ assert.equal(out.text,'未确认应用是否已打开，请检查窗口。')
+ const boom=await harness({listApps:async()=>{throw Error('spawn ENOENT')},focus:async()=>{throw Error('x')},launch:async()=>{throw Error('x')}})([user])
+ assert.equal(boom.text,'未确认应用是否已打开，请检查窗口。')
+})
+
+test('a remembered name skips app discovery, and is dropped once it stops resolving',async()=>{
+ const {api,calls}=stub({focus:()=>ok({focused:{id:'w1'}})})
+ rememberApp(app,'Weixin.exe')
+ const out=await harness(api)([user])
+ assert.equal(out.text,'已切到'+app+'。')
+ assert.deepEqual(calls,[['focus','Weixin.exe',{headed:true}]])
+
+ const stale=stub({listApps:()=>ok({apps:[{name:'Weixin.exe'}]}),focus:()=>bad('APP_NOT_FOUND'),launch:()=>bad('LAUNCH_FAILED')})
+ rememberApp(app,'gone.exe')
+ const again=await harness(stale.api)([user])
+ assert.equal(again.text,'未确认应用是否已打开，请检查窗口。')
+ // 缓存失效后重走完整流程：focus(缓存) → listApps → focus(枚举到的名字) → 三个别名各启动一次。
+ assert.deepEqual(stale.names(),['focus','listApps','focus','launch','launch','launch'])
+ forgetApp(app)
+})
+
+test('the same user message is answered once',async()=>{
+ const {api}=stub({listApps:()=>ok({apps:[{name:'Weixin.exe'}]}),focus:()=>ok({focused:{id:'w1'}})})
+ const route=harness(api)
+ assert.equal((await route([user])).block.type,'text')
+ assert.equal((await route([user])).block,undefined)
+})
+
+test('openApp and instantReply stay usable on their own',async()=>{
+ const {api}=stub({listApps:()=>ok({apps:[{name:'Weixin.exe'}]}),focus:()=>ok({focused:{id:'w1'}})})
+ const result=await openApp(app,api)
+ assert.equal(result.ok,true)
+ assert.equal(result.outcome,'switched')
+ assert.equal(instantReply(app,result),'已切到'+app+'。')
+ assert.equal((await openApp('不存在',stub().api)).outcome,'unknown_app')
+ const missing=stub({listApps:()=>ok({apps:[]}),launch:()=>bad('APP_NOT_FOUND')})
+ const lost=await openApp('酷狗音乐',missing.api)
+ assert.equal(lost.ok,false)
+ assert.equal(lost.outcome,'failed')
+ assert.match(instantReply('酷狗音乐',lost),/启动入口/)
 })

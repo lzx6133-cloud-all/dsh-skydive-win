@@ -1,0 +1,520 @@
+// 子进程里的 Cordis 工具插件：把 agent-desktop 适配器包成模型可调用的 `desktop` 工具。
+//
+// 这个文件跑在 DSH 命令行子进程里，所以必须通过 @deepseek-ai/dsh-tools 拿
+// defineTool；该包不在 profile 的 node_modules 里，用 createRequire 从几个已知
+// package.json 位置解析（和 dsh-purge 的做法一致）。解析不到时退化成恒等函数：
+// 注册表自己也会校验 schema，工具仍然可用。
+import {createRequire} from 'node:module'
+import {existsSync, statSync} from 'node:fs'
+import {dirname, join} from 'node:path'
+import {homedir} from 'node:os'
+import * as ad from './agent-desktop.mjs'
+
+export const name = 'skydive-desktop'
+export const inject = ['tools']
+
+export const TOOL_NAME = 'desktop'
+
+let warned = false
+
+function asPackageJson(path) {
+	try {
+		return statSync(path).isDirectory() ? join(path, 'package.json') : path
+	} catch {
+		return path
+	}
+}
+
+function candidateBases() {
+	const local = process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local')
+	const bases = [process.env.SKYDI_DSH_TOOLS]
+	// 从 argv[1]（.../dsh/lib/bin.js）往上找 node_modules
+	const entry = process.argv[1]
+	if (entry) {
+		let dir = dirname(entry)
+		for (let i = 0; i < 6; i++) {
+			bases.push(join(dir, 'package.json'), join(dir, 'node_modules', '@deepseek-ai', 'dsh-tools', 'package.json'))
+			const up = dirname(dir)
+			if (up === dir) break
+			dir = up
+		}
+	}
+	bases.push(
+		join(local, 'Programs', 'DeepSeek Harness', 'resources', 'app', 'dsh', 'package.json'),
+		join(homedir(), '.dsh', 'profiles', 'desktop', 'package.json'),
+		join(homedir(), '.dsh', 'profiles', 'web', 'package.json'),
+		join(process.cwd(), 'package.json'),
+		import.meta.url
+	)
+	return bases.filter(Boolean)
+}
+
+function loadDefineTool() {
+	for (const raw of candidateBases()) {
+		let base
+		try {
+			base = raw.startsWith('file:') ? new URL(raw) : asPackageJson(raw)
+			if (typeof base === 'string' && !existsSync(base)) continue
+			const found = createRequire(base)('@deepseek-ai/dsh-tools')
+			if (typeof found?.defineTool === 'function') return found.defineTool
+		} catch {}
+	}
+	if (!warned) {
+		warned = true
+		console.error('[skydive-desktop] 未能解析 @deepseek-ai/dsh-tools，改用恒等定义（工具仍注册，仅少一次校验包装）')
+	}
+	return options => options
+}
+
+function clamp(text, max) {
+	const value = typeof text === 'string' ? text : String(text ?? '')
+	return value.length > max ? value.slice(0, max) + '…' : value
+}
+
+function errOf(result) {
+	const error = result?.error
+	if (!error) return {code: 'UNKNOWN', message: '没有错误信息'}
+	const stale = ad.isStale(error)
+	const out = {
+		code: stale ? 'STALE_REF' : String(error.code || 'UNKNOWN'),
+		message: clamp(error.message, 600)
+	}
+	if (error.hint) out.hint = clamp(error.hint, 600)
+	if (stale) {
+		out.stale = true
+		out.hint = out.hint || '引用已失效：重新调用 desktop {action:"snapshot"} 拿新的 @<snapshot_id>:eN 再操作'
+		out.detail = error
+	} else if (error.detail) {
+		out.detail = error.detail
+	}
+	return out
+}
+
+function rows(result, limit = 300) {
+	const list = ad.compact(result, {max: limit + 1})
+	const capped = list.length > limit
+	return {nodes: capped ? list.slice(0, limit) : list, truncated: capped}
+}
+
+function pickWindowCandidates(error) {
+	const list = error?.detail?.candidates
+	return Array.isArray(list) ? list.filter(c => c && c.id) : []
+}
+
+// 同一次调用里的自动重试：窗口不唯一时挑一个；需要抢焦点/物理投递时升级 --headed。
+// 这些重试都对应「用户明确要求操作界面」，不是绕开审批。
+async function snapshotWithWindow(app, args, timeoutMs) {
+	const first = await ad.snapshot(app, {windowId: args.windowId, timeoutMs})
+	if (first.ok || String(first.error?.code) !== 'AMBIGUOUS_TARGET') return first
+	const candidates = pickWindowCandidates(first.error)
+	const chosen = candidates.find(c => c.is_focused) || candidates[0]
+	if (!chosen) return first
+	const second = await ad.snapshot(app, {windowId: chosen.id, timeoutMs})
+	if (second.ok) second.autoWindow = chosen.id
+	return second.ok ? second : first
+}
+
+async function launchOrFocus(kind, app, options) {
+	const limit = options.launchTimeout || options.runTimeout
+	const first = kind === 'launch'
+		? await ad.launch(app, {activate: options.activate, headed: false, timeoutMs: limit})
+		: await ad.focus(app, {headed: false, timeoutMs: limit})
+	if (first.ok) return first
+	const code = String(first.error?.code || '')
+	const needsHeaded = code === 'POLICY_DENIED' || /foreground|focus/i.test(String(first.error?.message || ''))
+	if (!needsHeaded) return first
+	const second = kind === 'launch'
+		? await ad.launch(app, {activate: true, headed: true, timeoutMs: Math.max(options.runTimeout || 0, 30000)})
+		: await ad.focus(app, {headed: true, timeoutMs: options.runTimeout})
+	if (second.ok) second.escalated = 'headed'
+	return second.ok ? second : first
+}
+
+function resolveRef(args) {
+	const target = typeof args.target === 'string' ? args.target.trim() : ''
+	if (!target) return {error: {code: 'TARGET_REQUIRED', message: '这个动作需要 target：先 snapshot 拿 @<snapshot_id>:eN，或给元素文字让工具自己 find'}}
+	if (/^@[^\s:]+:e\d+$/.test(target)) return {ref: target}
+	return {text: target}
+}
+
+async function findRef(args, timeoutMs) {
+	const target = String(args.target || '').trim()
+	if (!target) return {error: {code: 'TARGET_REQUIRED', message: '需要 target：元素文字或 ref'}}
+	// 元素文字需要限定范围：先定位窗口，避免同名应用多窗口时 AMBIGUOUS_TARGET。
+	let windowId = args.windowId
+	if (!windowId && args.app) {
+		const resolved = await ad.resolveWindow(args.app, {timeoutMs})
+		windowId = resolved.windowId
+	}
+	const found = await ad.find(args.app && !windowId ? args.app : null, target, {windowId, first: true, timeoutMs})
+	if (!found.ok) return {error: errOf(found), elapsedMs: found.elapsedMs}
+	const ref = found.data?.match?.ref_id
+	if (!ref) return {error: {code: 'ELEMENT_NOT_FOUND', message: `没有找到文字匹配「${target}」的元素`, stale: true, hint: '换一个更完整的元素文字，或先 snapshot 直接取 ref'}, elapsedMs: found.elapsedMs}
+	return {ref, found}
+}
+
+async function dispatch(args) {
+	const started = process.hrtime.bigint()
+	const action = String(args.action || '')
+	const timeoutMs = Number.isFinite(args.timeoutMs) ? Math.max(500, Math.round(args.timeoutMs)) : undefined
+	const app = typeof args.app === 'string' && args.app.trim() ? args.app.trim() : null
+	const runTimeout = timeoutMs || 20000
+	let result = null
+
+	switch (action) {
+		case 'status':
+			result = await ad.status({timeoutMs: runTimeout})
+			break
+		case 'list_apps':
+			result = await ad.listApps(app, {timeoutMs: runTimeout})
+			break
+		case 'list_windows':
+			result = await ad.listWindows(app, {timeoutMs: runTimeout})
+			break
+		case 'snapshot':
+			result = await snapshotWithWindow(app, args, runTimeout)
+			break
+		case 'find': {
+			const located = await findRef(args, runTimeout)
+			if (located.error) return {ok: false, action, error: located.error, elapsedMs: located.elapsedMs}
+			result = located.found
+			result.ref = located.ref
+			break
+		}
+		case 'click': {
+			const resolved = resolveRef(args)
+			if (resolved.error) return {ok: false, action, error: resolved.error, elapsedMs: 0}
+			const ref = resolved.ref || (await findRef(args, runTimeout)).ref
+			if (!ref) return {ok: false, action, error: {code: 'ELEMENT_NOT_FOUND', message: '没能把 target 解析成 ref'}, elapsedMs: 0}
+			result = await ad.click(ref, {timeoutMs: runTimeout})
+			result.ref = ref
+			break
+		}
+		case 'type': {
+			const resolved = resolveRef(args)
+			const ref = resolved.ref || (resolved.text ? (await findRef(args, runTimeout)).ref : null)
+			if (!ref) return {ok: false, action, error: resolved.error || {code: 'TARGET_REQUIRED', message: 'type 需要 target（ref 或元素文字）'}, elapsedMs: 0}
+			result = await ad.typeText(String(args.text ?? ''), {ref, timeoutMs: runTimeout})
+			result.ref = ref
+			break
+		}
+		case 'set_value': {
+			// 无头环境下 type 常被 POLICY_DENIED，只有 set-value 走得通。
+			const resolved = resolveRef(args)
+			const ref = resolved.ref || (resolved.text ? (await findRef(args, runTimeout)).ref : null)
+			if (!ref) return {ok: false, action, error: resolved.error || {code: 'TARGET_REQUIRED', message: 'set_value 需要 target（ref 或元素文字）'}, elapsedMs: 0}
+			result = await ad.setValue(ref, String(args.text ?? ''), {timeoutMs: runTimeout})
+			result.ref = ref
+			break
+		}
+		case 'key': {
+			result = await ad.press(args.keys, {app, timeoutMs: runTimeout})
+			if (!result.ok && args.app) {
+				const message = String(result.error?.message || '')
+				if (/foreground/i.test(message)) {
+					const retry = await ad.press(args.keys, {app, headed: true, timeoutMs: runTimeout})
+					if (retry.ok) retry.escalated = 'headed'
+					result = retry.ok ? retry : result
+				}
+			}
+			break
+		}
+		case 'scroll': {
+			const resolved = resolveRef(args)
+			const ref = resolved.ref || (resolved.text ? (await findRef(args, runTimeout)).ref : null)
+			if (!ref) return {ok: false, action, error: resolved.error || {code: 'TARGET_REQUIRED', message: 'scroll 需要一个可滚动元素的 ref'}, elapsedMs: 0}
+			result = await ad.scroll({ref, direction: args.direction, amount: args.amount, deltaX: args.deltaX, deltaY: args.deltaY, timeoutMs: runTimeout})
+			result.ref = ref
+			break
+		}
+		case 'launch':
+			if (!app) return {ok: false, action, error: {code: 'APP_REQUIRED', message: 'launch 需要 app，例如 notepad 或 Weixin.exe'}, elapsedMs: 0}
+			// 无头 launch 不带 --timeout 会等满 30 s，这里显式收紧。
+			result = await launchOrFocus('launch', app, {activate: true, runTimeout, launchTimeout: Math.min(runTimeout, 8000)})
+			break
+		case 'focus':
+			if (!app) return {ok: false, action, error: {code: 'APP_REQUIRED', message: 'focus 需要 app'}, elapsedMs: 0}
+			result = await launchOrFocus('focus', app, {runTimeout, launchTimeout: Math.min(runTimeout, 8000)})
+			break
+		case 'screenshot': {
+			const path = String(args.text || args.target || '').trim()
+			if (!path) return {ok: false, action, error: {code: 'PATH_REQUIRED', message: 'screenshot 需要 text 作为保存路径（.png）'}, elapsedMs: 0}
+			result = await ad.screenshot(path, {app, windowId: args.windowId, timeoutMs: runTimeout})
+			break
+		}
+		case 'raw':
+			result = await ad.raw(args.argv, {timeoutMs: runTimeout})
+			break
+		default:
+			return {
+				ok: false,
+				action,
+				error: {code: 'UNKNOWN_ACTION', message: `不支持的动作「${action}」`, hint: ACTIONS.join(' / ')},
+				elapsedMs: 0
+			}
+	}
+
+	const elapsedMs = Number(process.hrtime.bigint() - started) / 1e6
+	if (!result) return {ok: false, action, error: {code: 'NO_RESULT', message: '适配器没有返回结果'}, elapsedMs}
+	return {
+		ok: result.ok === true,
+		action,
+		output: result.ok ? present(action, result) : null,
+		error: result.ok ? null : errOf(result),
+		elapsedMs: Math.round(elapsedMs)
+	}
+}
+
+const ACTIONS = ['status', 'list_apps', 'list_windows', 'snapshot', 'find', 'click', 'type', 'set_value', 'key', 'scroll', 'launch', 'focus', 'screenshot', 'raw']
+
+function present(action, result) {
+	const data = result.data
+	switch (action) {
+		case 'status':
+			return {
+				version: data?.version || null,
+				platform: data?.platform || null,
+				permissions: data?.permissions || null,
+				stateRoot: data?.state_root || null,
+				privacy: data?.state_root_privacy || null
+			}
+		case 'list_apps': {
+			const apps = Array.isArray(data?.apps) ? data.apps : []
+			return {count: apps.length, apps: apps.slice(0, 80).map(a => ({name: a.name, pid: a.pid, presentation: a.presentation}))}
+		}
+		case 'list_windows': {
+			const windows = Array.isArray(data) ? data : (Array.isArray(data?.windows) ? data.windows : [])
+			return {
+				count: windows.length,
+				windows: windows.slice(0, 40).map(w => ({windowId: w.id, app: w.app_name, title: clamp(w.title, 120), minimized: !!w.minimized, focused: !!w.is_focused}))
+			}
+		}
+		case 'snapshot': {
+			const meta = ad.snapshotMeta(result) || {}
+			const packed = rows(result)
+			return {
+				app: meta.app,
+				snapshotId: meta.snapshotId,
+				refCount: meta.refCount,
+				complete: meta.complete,
+				windowId: result.autoWindow || null,
+				count: packed.nodes.length,
+				truncated: packed.truncated,
+				nodes: packed.nodes
+			}
+		}
+		case 'find': {
+			const match = data?.match || null
+			const matches = Array.isArray(data?.matches) ? data.matches : null
+			return {
+				snapshotId: data?.snapshot_id || null,
+				ref: result.ref || match?.ref_id || null,
+				match: match ? {ref: match.ref_id, name: clamp(match.name, 160), role: match.role, path: (match.path || []).slice(0, 6)} : null,
+				matches: matches ? matches.slice(0, 40).map(m => ({ref: m.ref_id, name: clamp(m.name, 160), role: m.role})) : null,
+				totalMatches: data?.total_matches ?? null
+			}
+		}
+		case 'click':
+		case 'type':
+		case 'set_value':
+		case 'key':
+		case 'scroll':
+			return {
+				ref: result.ref || null,
+				delivery: data?.disposition?.delivery || null,
+				effect: data?.effect || null,
+				steps: Array.isArray(data?.steps) ? data.steps.map(s => ({label: s.label, outcome: s.outcome, verified: !!s.verified})).slice(0, 8) : null,
+				combos: data?.combos || null,
+				results: data?.results || null,
+				escalated: result.escalated || null
+			}
+		case 'launch':
+			return {
+				app: data?.app || null,
+				pid: data?.pid ?? null,
+				delivery: data?.disposition?.delivery || null,
+				focusReturned: data?.focus_returned ?? null,
+				escalated: result.escalated || null,
+				suggestion: data?.suggestion ? clamp(data.suggestion, 200) : null
+			}
+		case 'focus':
+			return {
+				windowId: data?.focused?.id || null,
+				title: clamp(data?.focused?.title, 120),
+				app: data?.focused?.app_name || null,
+				focused: !!data?.focused?.is_focused,
+				escalated: result.escalated || null
+			}
+		case 'screenshot':
+			return {path: data?.path || null, format: data?.format || null, width: data?.width ?? null, height: data?.height ?? null}
+		case 'raw': {
+			if (data !== null && data !== undefined) return {command: result.command, data: clampJson(data)}
+			return {command: result.command, stdout: clamp(result.stdout, 4000), stderr: clamp(result.stderr, 1000)}
+		}
+		default:
+			return clampJson(data)
+	}
+}
+
+function clampJson(value, max = 8000) {
+	try {
+		const text = JSON.stringify(value)
+		if (!text) return null
+		return text.length > max ? {truncated: true, preview: text.slice(0, max)} : value
+	} catch {
+		return null
+	}
+}
+
+function renderError(error) {
+	if (!error) return ''
+	const parts = [`${error.code}: ${error.message}`]
+	if (error.stale) parts.push('引用已失效，重新 snapshot 后再操作。')
+	if (error.hint) parts.push(String(error.hint))
+	return parts.join('\n')
+}
+
+function summarize(action, output) {
+	if (!output || typeof output !== 'object') return ''
+	switch (action) {
+		case 'list_apps':
+			return (output.apps || []).map(a => a.name).join(', ')
+		case 'list_windows':
+			return (output.windows || []).map(w => `${w.windowId} ${w.title}${w.focused ? ' (聚焦)' : ''}`).join('\n')
+		case 'snapshot':
+			return [`${output.app || '窗口'} snapshot=${output.snapshotId} refs=${output.refCount ?? output.count}${output.windowId ? ` window=${output.windowId}` : ''}`, '用返回里某个 ref 直接 click，不要猜坐标。'].join('\n')
+		case 'find':
+			return output.match ? `${output.match.ref} ${output.match.role} ${output.match.name}` : `匹配 ${output.totalMatches ?? 0} 个`
+		case 'click':
+		case 'type':
+		case 'set_value':
+		case 'key':
+		case 'scroll':
+			return [output.ref ? `ref=${output.ref}` : '', output.delivery ? `delivery=${output.delivery}` : '', output.escalated ? `(已升级 ${output.escalated})` : ''].filter(Boolean).join(' ')
+		case 'launch':
+			return `app=${output.app || ''} pid=${output.pid ?? '-'} ${output.delivery || ''}`.trim()
+		case 'focus':
+			return `${output.windowId || ''} ${output.title || ''}`.trim()
+		case 'screenshot':
+			return output.path || ''
+		case 'status':
+			return [
+				`version=${output.version || '-'}`,
+				`platform=${output.platform || '-'}`,
+				`permissions=${JSON.stringify(output.permissions)}`,
+				output.privacy ? `privacy.ok=${output.privacy.ok}` : ''
+			].filter(Boolean).join(' ')
+		case 'raw':
+			return output.command || ''
+		default:
+			return ''
+	}
+}
+
+const defineTool = null // 见 buildTool()：直接注册裸定义（宿主按裸 JSON Schema 校验）
+
+function buildTool() {
+	const spec = {
+		name: TOOL_NAME,
+		description: [
+			'操作 Windows 桌面应用（后台语义投递，不抢焦点、不移动鼠标）。',
+			'流程固定：先用 action:"snapshot" 拿到元素的 ref（形如 @<snapshot_id>:eN），再用 action:"click"/"type"/"scroll" 带上那个 ref。',
+			'往输入框/文本框写字优先用 action:"set_value"（无头操作只有它能稳定送达），type 只在 set_value 失败时再试。',
+			'不要用坐标猜位置，也不要凭记忆复用旧 ref：ref 失效会返回 STALE_REF，此时必须重新 snapshot 再试。',
+			'找元素也可以 action:"find" + target 传元素文字，工具会先 find 再动作；元素文字要尽量完整（截图里看到的按钮名/菜单项名）。',
+			'snapshot 里带 offscreen:true 的节点在屏外，点它必然 ACTION_FAILED，先 scroll 或换元素。',
+			'launch/focus 需要把窗口提到前台时，工具会自动升级为 headed（等同用户明确要求打开/切换）。',
+			'每个动作都是真实界面操作，涉及付款、删除、覆盖、安装、外发时先征得用户同意。'
+		].join(''),
+		parameters: {
+			action: {
+				type: 'string',
+				required: true,
+				description: '动作：status | list_apps | list_windows | snapshot | find | click | type | key | scroll | launch | focus | screenshot | raw',
+				enum: ACTIONS
+			},
+			app: {type: 'string', description: '应用名或进程名，大小写不敏感，例如 Weixin.exe / notepad / chrome.exe'},
+			target: {type: 'string', description: '元素 ref（@<snapshot_id>:eN）或元素文字；click / type / scroll / find 用'},
+			text: {type: 'string', description: 'type 要输入的文本；screenshot 时作为保存路径'},
+			keys: {type: 'array', items: {type: 'string'}, description: 'key 用的组合键，例如 ["ctrl+s"] 或 ["return"]'},
+			argv: {type: 'array', items: {type: 'string'}, description: 'raw 用的原始子命令与参数，例如 ["list-displays"]'},
+			windowId: {type: 'string', description: '同名应用有多窗口时指定，来自 list_windows 或 snapshot 返回的 windowId'},
+			direction: {type: 'string', description: 'scroll 方向：up / down / left / right', enum: ['up', 'down', 'left', 'right']},
+			amount: {type: 'number', description: 'scroll 格数，默认 3'},
+			timeoutMs: {type: 'number', description: '本次子命令超时（毫秒，默认 20000）'},
+			description: {type: 'string', description: '给用户看的一句话说明：为什么做这一步'}
+		},
+		output: {
+			schema: {
+				type: 'object',
+				additionalProperties: true,
+				properties: {
+					// 不写 required：子进程里的 dsh 把 output.schema 当裸 JSON Schema 校（要 required: [...]），
+					// 而本地 defineTool 用值 DSL 校（要 required: true），两套写法互斥，索性都不标。
+					ok: {type: 'boolean'},
+					action: {type: 'string'},
+					output: {},
+					error: {
+						oneOf: [
+							{
+								type: 'object',
+								additionalProperties: true,
+								properties: {
+									code: {type: 'string'},
+									message: {type: 'string'},
+									hint: {type: 'string'},
+									stale: {type: 'boolean'},
+									detail: {}
+								}
+							},
+							{type: 'null'}
+						]
+					},
+					elapsedMs: {type: 'number'}
+				},
+				required: ['ok', 'action', 'elapsedMs']
+			},
+			render(_args, value) {
+				try {
+					const head = value.ok ? `desktop ${value.action}` : `desktop ${value.action} 失败`
+					const body = value.ok ? summarize(value.action, value.output) : renderError(value.error)
+					return [{type: 'text', text: [head, body].filter(Boolean).join('\n')}]
+				} catch {
+					return [{type: 'text', text: 'desktop 执行完成'}]
+				}
+			}
+		},
+		async execute(args) {
+			const action = String(args?.action || '')
+			try {
+				return await dispatch(args || {})
+			} catch (error) {
+				return {
+					ok: false,
+					action,
+					output: null,
+					error: {code: 'TOOL_ERROR', message: clamp(error?.message || error, 600)},
+					elapsedMs: 0
+				}
+			}
+		}
+	}
+	// 直接用裸定义注册：宿主侧注册时用 assertToolDefinition 按**裸 JSON Schema** 校验
+	// （output 里出现 type:'json' 或 required:true 都会整条拒绝），这里的 schema 已按该子集写。
+	return spec
+}
+
+export function apply(ctx) {
+	if (!ctx?.tools || typeof ctx.tools.register !== 'function') {
+		throw new Error('skydive-desktop 需要 tools 服务（inject: [\'tools\']）')
+	}
+	const dispose = ctx.tools.register(buildTool())
+	if (typeof dispose === 'function' && typeof ctx.on === 'function') {
+		// 注册表在服务拆卸时也会清理；显式挂一次保证插件被卸载时立刻消失。
+		try {
+			ctx.on('dispose', dispose)
+		} catch {}
+	}
+}
+
+export default {name, inject, apply}

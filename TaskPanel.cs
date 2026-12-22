@@ -4,17 +4,23 @@ using System.Windows.Controls;
 using System.Windows.Input;
 
 partial class PanelApp {
- bool compactTask,historyOpen;
+ bool compactTask,historyOpen,historyTouched;
  int historyCount,historyErrors;
  string historyCache="";
+ // desktop 是宿主唯一的电脑操控工具；历史里若出现裸工具名，换成界面用语。
+ static string StepName(string label){
+  return label=="desktop"?"操控电脑":label;
+ }
  void ReadHistory(object state){
   var items=Arr(state,"history");
-  if(items.Length==0||S(state,"sid")!=sid)historyOpen=false;
+  if(items.Length==0||S(state,"sid")!=sid){historyOpen=false;historyTouched=false;}
   string cache=json.Serialize(items);
   if(cache==historyCache)return;
   historyCache=cache;
   var list=UI<StackPanel>("HistoryList");
   list.Children.Clear();historyErrors=0;historyCount=items.Length;
+  // 有步骤时默认把记录展开，一次操作就能看完；用户手动收起后不再自动弹开。
+  if(items.Length>0&&!historyTouched)historyOpen=true;
   for(int i=items.Length-1;i>=Math.Max(0,items.Length-30);i--){
    object item=items[i];
    string outcome=S(item,"outcome");
@@ -23,19 +29,20 @@ partial class PanelApp {
    string result=failed?"出错":outcome=="returned"?"已返回":outcome=="running"?"执行中":"未确认";
    long ms;
    if(Int64.TryParse(S(item,"elapsed"),out ms)&&ms>=0)
-    result=(ms<1000?ms+" ms":(ms/1000.0).ToString("0.0")+" s")+"  ·  "+result;
+    result="耗时 "+(ms<1000?ms+" ms":(ms/1000.0).ToString("0.0")+" s")+"  ·  "+result;
    var row=new DockPanel{Margin=new Thickness(0,3,4,3)};
    var detail=new TextBlock{Text=result,FontSize=11,VerticalAlignment=VerticalAlignment.Center,
     Foreground=failed?System.Windows.Media.Brushes.Firebrick:outcome=="running"?System.Windows.Media.Brushes.RoyalBlue:System.Windows.Media.Brushes.DimGray};
    DockPanel.SetDock(detail,Dock.Right);row.Children.Add(detail);
-   string label=S(item,"number")+"   "+S(item,"label");
+   string label=S(item,"number")+"   "+StepName(S(item,"label"));
    row.Children.Add(new TextBlock{Text=label,ToolTip=label,Margin=new Thickness(0,0,6,0),FontSize=12,TextTrimming=TextTrimming.CharacterEllipsis});
    list.Children.Add(row);
   }
  }
  void ToggleHistory(bool show){
-  if(token!=""||historyCount==0||Guiding)return;
-  if(show)ExpandTask();
+   if(token!=""||historyCount==0||Guiding)return;
+  historyTouched=true;
+   if(show)ExpandTask();
   historyOpen=show;
   if(show)UI<ScrollViewer>("HistoryScroll").ScrollToTop();
   Layout();
