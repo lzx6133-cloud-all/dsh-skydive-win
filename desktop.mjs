@@ -30,7 +30,7 @@ export class DesktopTask{
   this.post=post;this.choice=model;this.log=log;this.sid='session-'+randomUUID()
   this.runId='';this.paused=false;this.recheck=false;this.revision=0
   this.questions=[];this.reply='';this.status='就绪'
-  this.resume=false;this.prompted=false;this.stderr=''
+   this.resume=false;this.resumePending=false;this.prompted=false;this.stderr=''
   // 请求号必须单调递增：固定用 1..4 时，叠加的 prompt/resume 会撞号，响应归属就错了。
    this.history=[];this.historySeq=0;this.steps=0;this.inflight=new Map();this.seq=0;this.pending=new Map()
    // 实时模式：未确认的插话、排队计数、服务端真实会话 id（与我们发出的引用 id 可能不同）。
@@ -94,7 +94,7 @@ export class DesktopTask{
  shutdown(keep){
   clearTimeout(this.timeout);clearTimeout(this.watch)
   clearTimeout(this.waitingFence);this.waitingFence=null
-  this.steerPending.clear();this.paused=false;this.recheck=false;this.autoAllowed=false
+   this.steerPending.clear();this.paused=false;this.recheck=false;this.autoAllowed=false;this.resumePending=false;this.quiet=false
   const p=this.child;this.child=null;this.ready=false;this.busy=false;this.questions=[];this.pending.clear();this.finishOpenSteps();this.warming=false;this.finished=false
   if(p){
    try{
@@ -214,6 +214,13 @@ export class DesktopTask{
  }
  fail(message){
   if(this.warming&&!this.busy){this.shutdown(false);return}
+  // 空闲的预热进程退出（被杀、崩溃）不算任务失败：悄悄丢掉，下次发送时重新拉起并 resume，不弹“执行中断”。
+  if(!this.busy){
+   const keep=this.prompted
+   this.log('idle-exit')
+   this.shutdown(true);this.resume=keep
+   return
+  }
   const keep=this.prompted
   this.turnError=true;this.log('task-fail')
   this.clearWatch()
@@ -258,20 +265,39 @@ export class DesktopTask{
    if(!label)return
    if(m.error){
     if(label==='resume'){
+     this.resumePending=false
      if(this.recheck){this.fail('无法恢复原会话 · 请核对当前进度后重新下达指令');return}
-     this.resume=false;this.prompted=false;this.sid='session-'+randomUUID();this.prompt();return
+     this.resume=false;this.prompted=false;this.sid='session-'+randomUUID()
+     // 安静预热接不回旧会话时不能凭空发一轮：换新会话后保持空闲，等用户下一条指令再正常新建。
+     if(!this.busy){this.state('就绪');return}
+     this.prompt();return
     }
     this.fail(this.describe(m.error));return
    }
-   if(label==='init'){
-    clearTimeout(this.timeout);this.ready=true;this.stderr=''
-    // 预热期间用户就开口了：不要吞掉这一轮，直接接着 resume/prompt。
-    if(this.warming){this.warming=false;const quiet=this.quiet;this.quiet=false;if(!this.busy){if(!quiet)this.state('就绪');return}}
-    if(this.resume){this.arm();this.rpc('resume','session/resume',{sessionId:this.sid})}
-    else this.prompt()
-    return
-   }
-   if(label==='resume'){this.resume=false;this.prompt();return}
+     if(label==='init'){
+     clearTimeout(this.timeout);this.ready=true;this.stderr=''
+     const warmed=this.warming
+     // 预热期间用户就开口了：不要吞掉这一轮，直接接着 resume/prompt。
+     if(warmed){this.warming=false;const quiet=this.quiet;this.quiet=false;if(!this.busy&&!quiet)this.state('就绪')}
+     // 停止/接管后的预热子进程也必须接回原会话：只把进程拉起来却不 resume，
+     // 下一句话会拿旧 sid 去 session/prompt，服务端按新建处理而报 session already exists。
+     if(this.resume){
+      this.resumePending=true
+      if(this.busy)this.arm()
+      this.rpc('resume','session/resume',{sessionId:this.sid})
+      return
+     }
+     // 安静预热结束就停在这里等指令；用户抢先开口（busy）或普通初始化才真正发 prompt。
+     if(warmed&&!this.busy)return
+     this.prompt()
+     return
+    }
+     if(label==='resume'){
+      this.resume=false;this.resumePending=false
+      // 静默预热只为把会话接回来，不主动发提示；有等待中的回合（接管/纠正）才立刻继续。
+      if(this.busy)this.prompt()
+      return
+     }
    if(label==='prompt'){
     // 服务端可能给会话另发真实 id（我们传的只是引用），后续调用以它为准。
     this.accepted=true
@@ -309,11 +335,13 @@ export class DesktopTask{
   this.state(this.ready?'正在处理…':'正在连接操控电脑服务…')
   try{if(!this.child)this.start();else if(!this.warming)this.prompt()}catch(e){this.fail(e.message)}
  }
- prompt(){
+prompt(){
   if(this.recheck&&!this.fenced){
    if(!this.waitingFence)this.waitingFence=setTimeout(()=>this.fail('未能启用窗口检查 · 已停止恢复'),2500)
    return
   }
+  // resume 还在路上：等它回包后由它接手发这一轮，别抢先用旧 sid 发 session/prompt。
+  if(this.resumePending)return
   this.prompted=true
   this.state('正在处理…')
   this.arm()

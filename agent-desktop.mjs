@@ -10,11 +10,30 @@ import {spawn} from 'node:child_process'
 import {existsSync, mkdirSync, statSync} from 'node:fs'
 import {delimiter, dirname, isAbsolute, join} from 'node:path'
 import {homedir} from 'node:os'
+import {fileURLToPath} from 'node:url'
 
 const EXE_NAMES = ['agent-desktop-win32-x64.exe', 'agent-desktop.exe', 'agent-desktop.cmd', 'agent-desktop']
 const MAX_STDIO = 8 * 1024 * 1024
+// npm 在 Windows 上装出来的命令是 .cmd 垫片。Node 的 spawn 直接执行 .cmd 会
+// 抛 EINVAL（必须经 cmd.exe），所以在解析阶段就尽量换成它背后的真 exe。
+const SCRIPT_RE = /\.(cmd|bat)$/i
+// 插件自带一份 agent-desktop（Apache-2.0，win32-x64，4.28 MB）。别人装插件即得，
+// 不依赖本机 npm 全局装过什么，也不怕 PATH 上只有 .cmd 垫片。
+const BUNDLED = fileURLToPath(new URL('./vendor/agent-desktop-win32-x64.exe', import.meta.url))
 
 let cachedBinary
+
+function exeBeside(launcher) {
+	const dir = dirname(launcher)
+	for (const root of [dir, join(dir, 'node_modules', 'agent-desktop')]) {
+		for (const name of EXE_NAMES) {
+			if (SCRIPT_RE.test(name)) continue
+			const hit = join(root, 'bin', name)
+			if (isFile(hit)) return hit
+		}
+	}
+	return null
+}
 
 function isFile(p) {
 	try {
@@ -29,12 +48,12 @@ function fromCandidate(candidate) {
 	if (typeof candidate !== 'string' || !candidate.trim()) return null
 	const raw = candidate.trim().replace(/^"(.*)"$/, '$1')
 	if (isAbsolute(raw) || raw.includes('\\') || raw.includes('/')) {
-		if (isFile(raw)) return raw
+		if (isFile(raw)) return exeBeside(raw) || raw
 		for (const name of EXE_NAMES) {
 			const direct = join(raw, name)
-			if (isFile(direct)) return direct
+			if (isFile(direct)) return exeBeside(direct) || direct
 			const nested = join(raw, 'bin', name)
-			if (isFile(nested)) return nested
+			if (isFile(nested)) return exeBeside(nested) || nested
 		}
 		return null
 	}
@@ -42,7 +61,7 @@ function fromCandidate(candidate) {
 		if (!dir) continue
 		for (const name of EXE_NAMES) {
 			const full = join(dir, name)
-			if (isFile(full)) return full
+			if (isFile(full)) return exeBeside(full) || full
 		}
 	}
 	return null
@@ -55,6 +74,7 @@ export function binary() {
 	const appData = process.env.APPDATA || join(homedir(), 'AppData', 'Roaming')
 	const candidates = [
 		process.env.SKYDI_AGENT_DESKTOP,
+		BUNDLED,
 		join(nodeRoot, 'node_modules', 'agent-desktop'),
 		join(appData, 'npm', 'node_modules', 'agent-desktop'),
 		'agent-desktop'
@@ -135,10 +155,18 @@ export function run(argv, options = {}) {
 	return new Promise(resolve => {
 		let child
 		try {
-			child = spawn(bin, args, {
+			// .cmd/.bat 不能直接 spawn（Windows 上会 EINVAL），必须交给 cmd.exe。
+			const script = SCRIPT_RE.test(bin)
+			const comspec = process.env.ComSpec || 'cmd.exe'
+			const file = script ? comspec : bin
+			const argv = script
+				? ['/d', '/s', '/c', `""${bin}" ${args.map(a => `"${String(a).replace(/"/g, '""')}"`).join(' ')}"`]
+				: args
+			child = spawn(file, argv, {
 				env: {...process.env, AGENT_DESKTOP_HOME: home(), ...(options.env || {})},
 				cwd: options.cwd || undefined,
 				windowsHide: true,
+				windowsVerbatimArguments: script,
 				stdio: ['pipe', 'pipe', 'pipe']
 			})
 		} catch (error) {

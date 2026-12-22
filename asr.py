@@ -34,7 +34,7 @@ PARTIAL_MS = 150
 # 0.42 s：实测 0 split / 0 missed（0.35 会切段，0.5 白等 80 ms）。
 VAD_MIN_SILENCE = float(os.environ.get('SKYDIVE_VAD_MIN_SILENCE', '0.42'))
 VAD_MAX_SPEECH = float(os.environ.get('SKYDIVE_VAD_MAX_SPEECH', '9.0'))
-VAD_MIN_SPEECH = float(os.environ.get('SKYDIVE_VAD_MIN_SPEECH', '0.1'))
+VAD_MIN_SPEECH = float(os.environ.get('SKYDIVE_VAD_MIN_SPEECH', '0.06'))
 
 # Terms the local models get wrong most often. voice-hotwords.txt adds more.
 BUILTIN_HOTWORDS = [
@@ -231,7 +231,8 @@ class SileroVad:
         import sherpa_onnx
         cfg = sherpa_onnx.VadModelConfig()
         cfg.silero_vad.model = str(bundle / 'silero_vad.onnx')
-        cfg.silero_vad.threshold = 0.5
+        # 0.35：实测把「停」「打开它」这类轻声短句收回来，同时不引回声误判。
+        cfg.silero_vad.threshold = float(os.environ.get('SKYDIVE_VAD_THRESHOLD', '0.35'))
         cfg.silero_vad.min_silence_duration = VAD_MIN_SILENCE
         cfg.silero_vad.max_speech_duration = VAD_MAX_SPEECH
         cfg.silero_vad.min_speech_duration = VAD_MIN_SPEECH
@@ -510,6 +511,35 @@ def emit(kind, **values):
     print(json.dumps(dict(kind=kind, **values), ensure_ascii=True), flush=True)
 
 
+CLOUD_ASR = '--emit-audio' in sys.argv
+
+
+class NullBackend:
+    """云端识别模式：本地不出字，只负责切句并把整句 WAV 交给宿主。"""
+
+    kind = 'cloud'
+    device = 'cloud'
+
+    def decode(self, audio):
+        return '', 0.0
+
+
+def wav_bytes(audio):
+    """16 kHz 单声道 PCM16 WAV，base64 交给面板转发。"""
+    import base64
+    import io
+    import wave
+    import numpy as np
+    data = (np.clip(audio, -1.0, 1.0) * 32767.0).astype('<i2').tobytes()
+    buffer = io.BytesIO()
+    with wave.open(buffer, 'wb') as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(RATE)
+        handle.writeframes(data)
+    return base64.b64encode(buffer.getvalue()).decode('ascii')
+
+
 def make_vad(backend):
     if silero_vad_available():
         try:
@@ -609,6 +639,9 @@ def stream_mode(backend, stop, flush, tickets=None):
             if audio.size < RATE // 5:
                 emit('empty_segment')
                 continue
+            if CLOUD_ASR:
+                emit('audio', wav=wav_bytes(audio), ms=int(audio.size / 16))
+                continue
             text, score = backend.decode(audio)
             if not text:
                 emit('empty_segment')
@@ -663,7 +696,10 @@ def worker():
                 commands.put(line)
         os._exit(0)
 
-    backend, notes = load_backend()
+    if CLOUD_ASR:
+        backend, notes = NullBackend(), []
+    else:
+        backend, notes = load_backend()
     threading.Thread(target=reader, daemon=True).start()
     emit('ready', device=backend.device, backend=backend.kind, notes=' | '.join(notes))
     while True:

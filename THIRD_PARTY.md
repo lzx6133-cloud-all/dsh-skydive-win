@@ -9,3 +9,6 @@ The plugin source is MIT licensed. Third-party models, Python and binary depende
 - [NumPy](https://numpy.org/) (BSD-3-Clause) for audio buffering.
 
 Whisper is no longer bundled. Older installs that still have `voice/small` keep working through the `faster-whisper` fallback path, which then relies on [CTranslate2](https://github.com/OpenNMT/CTranslate2) and [PyAV](https://github.com/PyAV-Org/PyAV) as installed there. Wheel versions of the current pack are recorded in `voice/versions.txt`; bundled notices are under `voice/runtime/packages` and `voice/licenses`.
+## Bundled in the plugin package (since 3.1.2)
+
+- [agent-desktop](https://github.com/vercel-labs/agent-desktop) 1.4.1 by Vercel Labs, Apache-2.0. One platform binary is shipped inside this plugin: `vendor/agent-desktop-win32-x64.exe` (win32-x64, 4.28 MB, SHA-256 `48a53a92809ea506985ae67d3961327474670964899307e0657ca65ae811192c`, copied unmodified from the npm package `agent-desktop@1.4.1` -> `bin/agent-desktop-win32-x64.exe`). License text: `vendor/LICENSE-Apache-2.0.txt`. Upstream source: https://github.com/vercel-labs/agent-desktop

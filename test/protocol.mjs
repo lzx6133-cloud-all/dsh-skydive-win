@@ -8,7 +8,7 @@ function harness(){
  const child={stdin:{writable:true,write(chunk){sent.push(JSON.parse(String(chunk).trim()))},end(){}},exitCode:null,kill(){}}
  const task=new DesktopTask(m=>posted.push(m),{provider:'demo',model:'demo-model'},()=>{})
  task.child=child
- return {task,sent,posted}
+ return {task,sent,posted,child}
 }
 const reply=(sent,label)=>sent.find(x=>x.method===label)
 
@@ -40,7 +40,7 @@ test('第二轮请求不会复用旧 id',()=>{
 
 test('resume 失败回退到新会话而不是卡住',()=>{
  const {task,sent}=harness()
- task.ready=true;task.resume=true;task.prompted=true
+ task.ready=true;task.resume=true;task.prompted=true;task.busy=true
  const oldSid=task.sid
  task.rpc('resume','session/resume',{sessionId:oldSid})
  task.handleLine(JSON.stringify({jsonrpc:'2.0',id:1,error:{code:'x',message:'unknown session'}}))
@@ -56,13 +56,79 @@ test('未知 id 的响应被忽略，不会误判为初始化完成',()=>{
  assert.equal(task.ready,false)
 })
 
-test('resume 成功后必须真的继续发 prompt',()=>{
+test('执行中被接管的回合 resume 成功后必须真的继续发 prompt',()=>{
  const {task,sent}=harness()
- task.ready=true;task.resume=true
+ task.ready=true;task.resume=true;task.busy=true
  task.rpc('resume','session/resume',{sessionId:task.sid})
  task.handleLine(JSON.stringify({jsonrpc:'2.0',id:1,result:{}}))
  assert.equal(task.resume,false)
  assert.ok(reply(sent,'session/prompt'),'resume 成功后要接着发 prompt，否则第二轮永远不开始')
+})
+
+/** 模拟 index.js 的“接管/停止 → prewarm”：不真的 spawn，只走 init 回包。 */
+function takeOver(harness){
+ const {task,sent,child,posted}=harness
+ task.ready=true;task.prompted=true;task.busy=true
+ task.stop(true)
+ assert.equal(task.child,null)
+ task.start=()=>{task.child=child;task.rpc('init','initialize',{})}
+ task.prewarm()
+ assert.ok(task.warming&&task.quiet)
+ task.handleLine(JSON.stringify({id:reply(sent,'initialize').id,result:{}}))
+ return {task,sent,child,posted}
+}
+test('接管后预热的新进程必须先接回原会话，下一句复用同一 sid',()=>{
+ const h=harness()
+ const {task,sent}=takeOver(h)
+ const sid=task.sid
+ const r=reply(sent,'session/resume')
+ assert.ok(r,'预热子进程 init 后必须发 session/resume，否则下一句会报 session already exists')
+ assert.equal(r.params.sessionId,sid)
+ assert.equal(task.resumePending,true)
+ assert.equal(reply(sent,'session/prompt'),undefined,'用户还没说话，不能自己发 prompt')
+ task.handleLine(JSON.stringify({id:r.id,result:{}}))
+ assert.equal(task.resumePending,false)
+ assert.equal(reply(sent,'session/prompt'),undefined,'静默接回会话后保持空闲')
+ task.send('第二句')
+ const prompts=sent.filter(x=>x.method==='session/prompt')
+ assert.equal(prompts.length,1)
+ assert.equal(prompts[0].params.sessionId,sid,'下一句应直接进原会话')
+ assert.equal(task.busy,true)
+})
+test('预热接回途中用户开口：等 resume 回包后只发一次 prompt',()=>{
+ const {task,sent}=takeOver(harness())
+ const r=reply(sent,'session/resume')
+ task.send('第二句')
+ assert.equal(reply(sent,'session/prompt'),undefined,'resume 还没回包，不能抢先用旧 sid 发 prompt')
+ assert.equal(task.busy,true)
+ task.handleLine(JSON.stringify({id:r.id,result:{}}))
+ const prompts=sent.filter(x=>x.method==='session/prompt')
+ assert.equal(prompts.length,1)
+ assert.equal(prompts[0].params.sessionId,task.sid)
+})
+test('空闲预热进程退出不弹执行中断，下次发送仍会接回原会话',()=>{
+ const {task,sent,posted}=takeOver(harness())
+ const sid=task.sid
+ task.handleLine(JSON.stringify({id:reply(sent,'session/resume').id,result:{}}))
+ task.fail('操控电脑服务连接失败')
+ assert.ok(!posted.some(m=>m.kind==='state'&&m.status==='执行中断'),'空闲进程退出不应打扰用户')
+ assert.equal(task.child,null)
+ assert.equal(task.resume,true)
+ assert.equal(task.quiet,false)
+ task.start=()=>{task.rpc('init','initialize',{})}
+ task.send('第三句')
+ assert.equal(reply(sent,'session/resume').params.sessionId,sid,'重新拉起后仍要接回同一会话')
+})
+test('静默预热接不回旧会话时换新会话并保持空闲',()=>{
+ const {task,sent,posted}=takeOver(harness())
+ const old=task.sid
+ task.handleLine(JSON.stringify({id:reply(sent,'session/resume').id,error:{code:'x',message:'unknown session'}}))
+ assert.notEqual(task.sid,old)
+ assert.equal(task.resume,false)
+ assert.equal(task.prompted,false)
+ assert.equal(task.resumePending,false)
+ assert.equal(reply(sent,'session/prompt'),undefined)
+ assert.equal(posted.at(-1).status,'就绪')
 })
 
 test('长回复折叠且保留尾段',()=>{
@@ -313,4 +379,17 @@ test('补充指令的空文本和换行不会送进子进程',()=>{
  assert.equal(task.steer('  \n '),false)
  assert.equal(task.steer('打开\n微信'),true)
  assert.equal(ops[0].text,'打开 微信')
+})
+
+import {transcribeWith} from '../index.js'
+test('云端识别：文本回传，缺服务/空音频/provider 异常各自回报原因',async()=>{
+ let seen=null
+ const ok={resolve:s=>{seen=s;return {...s,provider:{}}},transcribe:async()=>({text:' 打开微信 ',audioSeconds:1,inferenceSeconds:0.4})}
+ assert.deepEqual(await transcribeWith(ok,Buffer.from('RIFFxxxxWAVE').toString('base64')),{text:'打开微信',error:''})
+ assert.equal(seen.providerId,'deepseek-asr')
+ assert.equal(seen.language,'zh')
+ assert.deepEqual(await transcribeWith(null,'QUJD'),{text:'',error:'no-speech-service'})
+ assert.deepEqual(await transcribeWith(ok,''),{text:'',error:'empty-audio'})
+ const bad={resolve:()=>({}),transcribe:async()=>{const e=new Error('boom');e.code='rate-limited';throw e}}
+ assert.deepEqual(await transcribeWith(bad,'QUJD'),{text:'',error:'rate-limited'})
 })

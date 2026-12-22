@@ -2,6 +2,8 @@
 
 把 DeepSeek Harness 放进一个常驻的 Windows 小窗：**独立会话**里提问、让它操作当前窗口、在浮窗里直接回答它的提问和授权请求。主对话不被占用，随时叫出来、随时收起。
 
+> **3.1.2 起，安装包自带 agent-desktop 1.4.1（win32-x64，Apache-2.0）** —— `vendor/agent-desktop-win32-x64.exe`（4.28 MB，SHA-256 `48a53a92…1192c`，许可全文见 `vendor/LICENSE-Apache-2.0.txt`）。别人装上插件就能点电脑，**不需要**再 `npm i -g agent-desktop`。解析顺序：`SKYDI_AGENT_DESKTOP` 环境变量 → 内置 exe → node 同级 `node_modules` → `%APPDATA%\npm` → PATH；只有 PATH 上 `.cmd` 垫片时会自动换成它背后的真 exe，或经 `cmd.exe` 调用。
+
 > 本项目基于 DeepSeek Harness 的 SDK 协议（`session/prompt`、`session/resume`、`approval/request`、`user-question/ask`）实现，灵感来自 [Freefall](https://github.com/walidboulanouar/freefall)。插件源码采用 **MIT** 许可，详见 [LICENSE](LICENSE)。
 
 <img src="docs/panel.png" width="440" alt="浮窗回复状态"> <img src="docs/panel-busy.png" width="300" alt="浮窗执行中，右下角为停止按钮">
@@ -41,6 +43,14 @@
 - 浮窗内按 Esc 优先接管正在执行或暂停的任务。空闲编辑时先清空草稿，再按一次收起回复。实时语音保持开启。后台仍可连按两次 Esc 接管。
 - 有语音任务排队时会显示数量和下一条内容，悬停可查看完整队列。点「移除」只删除下一条。说“取消排队”可清空等待项。暂停和接管会清空队列。
 - “大肥鱼”唤醒词开关和常用应用提前打开开关保存在当前用户的 `~/.dsh/skydive-private/voice-options.txt`。重新打开浮窗会恢复这两项设置，麦克风仍需手动开启。
+
+## 3.1 语音识别跟着你的 DSH 走（云端优先 · 本地兜底）
+
+- 识别不再绑死本地模型：每一句由面板切成 16 kHz 单声道 PCM16 WAV，交给插件宿主，再交给 **你 DSH 里配置的语音服务**（`ctx.speechToText`，默认 provider `deepseek-asr`，凭据由 DSH 的登录态管）。插件不内置模型、不保存 token、不直连 API。
+- 失败会明确回报并自动落回本地：`no-speech-service`（DSH 没有启用语音服务）、`credentials-rejected`（没登录）、`quota-exceeded`、`rate-limited`、超时。状态栏写明原因，下一句就用本地 SenseVoice（需要 voice-pack）。
+- 只想本地、不出网：设环境变量 `SKYDIVE_ASR_MODE=local`。轻声短句老被切掉可调 `SKYDIVE_VAD_THRESHOLD`（默认 0.35）和 `SKYDIVE_VAD_MIN_SPEECH`（默认 0.06）。
+- 隐私：云端模式只上传当前这一句音频；不开实时语音就不录音。
+- 另外两处反馈修好：朗读或等你回答时，非停止口令会给提示（不再静默丢弃）；不像指令时会显示「已听到「……」，方便判断是识别错还是它没执行。
 
 ## 2.7.1 实时语音与环境音
 
@@ -99,7 +109,8 @@
 
 轻量包不带模型。插件第一次启用时会检查 `voice/runtime/python.exe`，缺失就自动从 [2.4.0 的 Release](https://github.com/lzx6133-cloud-all/dsh-skydive-win/releases/tag/v2.4.0) 拉 `voice-pack-2.4.0.tgz`（约 320 MB），校验 SHA-256 后用系统自带 `tar` 解开，整个过程只写日志、不打断对话。
 
-- 进度和结果在 `~/.dsh/skydive-health.txt` 里搜索 `voice-pack` 行；下载完成前语音按钮会提示识别器不可用
+- 进度和结果在 `~/.dsh/skydive-health.txt` 里搜索 `voice-pack` 行；下载完成前右键语音按钮可看到「语音包后台下载中 xx%」
+- 下载支持断点续传：连接被掐断时半截文件留在 `%TEMP%\skydive-voice-2.4.0.tgz`，同一次运行里按 1→2→4→8→16→30 分钟退避自动重试，进程重启后也会从断点接着下；只有 SHA-256 不符的坏包才会被删掉重来
 - 想跳过自动下载：新建空文件 `~/.dsh/skydive-private/no-voice-pack`
 - 从 2.3 升上来的老安装：下次启动会检测到缺 SenseVoice 模型，自动补拉一次 2.4 的包，并把旧的 `voice/small`（约 460 MB）删掉
 - 网络受限时也可以手动装：下载同一个 tgz，把里面的 `voice/` 解到插件目录即可；旧的离线整包 `dsh-skydive-win-2.2.0-offline.tgz` 也仍然可用

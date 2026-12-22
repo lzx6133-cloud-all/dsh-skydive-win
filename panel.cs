@@ -199,6 +199,18 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
      switch(S(m,"op")){case "show":Reveal();break;case "hide":HidePanel();break;case "exit":QuitPanel();break;}
      return;
    }
+    // 宿主告知：云端识别可用与否。可用就不再要求本地模型包，只需 python + asr.py。
+    if(S(m,"kind")=="asr"){
+      bool cloud=true.Equals(Get(m,"cloud"));
+      // 想只用本地模型：设 SKYDIVE_ASR_MODE=local，音频就不出本机。
+      if(String.Equals(Environment.GetEnvironmentVariable("SKYDIVE_ASR_MODE"),"local",StringComparison.OrdinalIgnoreCase))cloud=false;
+      if(cloud!=cloudAsr){cloudAsr=cloud;if(!live)CloseWorker();}
+      if(localOption!=null&&cloud&&!localOption.IsChecked&&String.IsNullOrWhiteSpace(pythonPath)==false){
+        localOption.IsEnabled=true;localOption.IsChecked=true;
+        localOption.Header="中文听写（云端 · 跟随 DSH 配置）";
+      }
+      return;
+    }
     if(S(m,"kind")=="ack"){
       if(S(m,"key")!=key)return;
       key="";send.IsEnabled=!Dictating();fresh.IsEnabled=!busy;

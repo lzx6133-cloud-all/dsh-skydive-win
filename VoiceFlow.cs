@@ -93,11 +93,22 @@ partial class PanelApp {
   long now=DateTime.UtcNow.Ticks/TimeSpan.TicksPerMillisecond;
   bool duplicate=LiveRoute.IsDuplicate(text,liveLast,now-liveAt,6000);
   string decision=LiveRoute.Decide(sid!="",busy,token!="",speaker!=null,text,score,duplicate);
-  if(decision=="ignore")return;
+  if(decision=="ignore"){
+   // 朗读/提问期间不是「没听见」而是故意不执行：说清楚，别让人以为麦克风坏了。
+   if(speaker!=null)ReplyHint("正在朗读 · 说「停止」可打断");
+   else if(token!="")ReplyHint("等你回答 · 说「取消」可跳过");
+   return;
+  }
   if(decision=="stop"){ClearFlow();liveLast="";LiveStop();return;}
   if(spoken=="取消排队"){voiceQueue.Clear();Layout();return;}
-  if(!intentWord.IsMatch(text)&&!RequireWake){
-   State("未识别为指令 · 继续听");return;
+  // 自由语音下不强求「动词开头」：像「在这个浏览器里面新开一个对话窗口」这种
+  // 完全正常的指令，以前会被动作词白名单挡下来。现在只挡语气词/寒暄，
+  // 识别分低的已经在上一步走了 confirm（落草稿），不会误执行。
+  if(Regex.IsMatch(spoken,"^(嗯+|啊+|哦+|呃+|唉+|噢+|喂|谢谢|好的|好|行|可以|没事|OK|ok)$")){
+    State("听到了「"+text+"」· 没当指令");return;
+  }
+  if(RequireWake&&!intentWord.IsMatch(text)){
+    State("不像指令 · 已听到「"+text+"」");return;
   }
   if(decision=="confirm"||float.IsNaN(score)||score>1){VoiceDraft(text,"已听写 · 核对后发送");return;}
   if(correction&&(busy||key!="")&&score>=LiveRoute.Auto){

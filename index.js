@@ -28,6 +28,24 @@ export function verifyPanel(base=dir){
  }
  return {ok:true}
 }
+/**
+ * 把一整句 16 kHz 单声道 PCM16 WAV（base64）交给用户 DSH 里配的语音识别 provider。
+ * 不自己连 API、不存凭据：provider、endpoint、登录态都由宿主提供；取不到就回报原因，让面板落回本地。
+ */
+export async function transcribeWith(service,wav){
+ if(!service)return {text:'',error:'no-speech-service'}
+ let bytes
+ try{bytes=Buffer.from(typeof wav==='string'?wav:'','base64')}catch{return {text:'',error:'bad-audio'}}
+ if(bytes.length===0)return {text:'',error:'empty-audio'}
+ try{
+  const spec=service.resolve({audio:bytes,providerId:'deepseek-asr',language:'zh'})
+  const result=await service.transcribe(spec,AbortSignal.timeout(25000))
+  return {text:String(result?.text??'').trim(),error:''}
+ }catch(error){
+  const code=typeof error?.code==='string'?error.code:String(error?.message??error)
+  return {text:'',error:code.slice(0,80)}
+ }
+}
 export const inject=['connection','webServer']
 export function apply(ctx){
  let panel,task,visible=false,model,closed=false,lastError='',closing=false
@@ -78,6 +96,17 @@ export function apply(ctx){
    if(panel?.stdin.writable)panel.stdin.write(JSON.stringify(m)+'\n')
    if(m?.kind==='state')wake()
   }
+  /**
+   * 云端识别走 DSH 自己的语音服务：provider、baseURL、登录态全由宿主管，
+   * 面板只送来一整句 16 kHz 单声道 PCM16 WAV。取不到服务就明确回报，面板落回本地。
+   */
+  function speechService(){
+   try{return ctx.speechToText??null}catch{return null}
+  }
+  async function transcribe(wav,done){
+   const result=await transcribeWith(speechService(),wav)
+   done(result.text,result.error)
+  }
  function status(){return panel?(visible?'visible':'hidden'):'off'}
  function reset(label){
   lastSend=null;task?.close();task=new DesktopTask(post,model,log);task.state(label)
@@ -104,11 +133,18 @@ export function apply(ctx){
   }
   p.on('error',cleanup);p.on('exit',cleanup)
   if(!task)reset('就绪');else task.state('就绪')
+  // 云端识别能力必须排在带 sid 的首条状态消息之后：面板靠第一条消息里的 sid 对齐会话，顺序反了会丢指令。
+  post({kind:'asr',cloud:Boolean(speechService())})
    createInterface({input:p.stdout}).on('line',line=>{
      if(panel!==p||closed)return
      let cmd;try{cmd=JSON.parse(line)}catch{return}
      if(!cmd||typeof cmd!=='object')return
      if(cmd.kind==='visibility'){visible=cmd.visible===true;return}
+     if(cmd.kind==='transcribe'){
+      const ticket=cmd.key
+      transcribe(cmd.wav,(text,error)=>{if(panel===p&&!closed)post({kind:'transcribed',key:ticket,text,error})})
+      return
+     }
      if(cmd.kind==='pause'||cmd.kind==='continue'){
        if(guide||cmd.sid!==task.sid||!cmd.runId||cmd.runId!==task.runId)return
        if(cmd.kind==='pause')task.pause(cmd.reason)
@@ -219,10 +255,26 @@ export function apply(ctx){
   // 2.4 起同时检查 SenseVoice 模型：老用户装着 2.3 的 Whisper 包时也会补拉一次。
   const hasPython=statSync(join(dir,'voice','runtime','python.exe'),{throwIfNoEntry:false})
   const hasSense=statSync(join(dir,'voice','sensevoice','model.int8.onnx'),{throwIfNoEntry:false})
-  if((!hasPython||!hasSense)&&statSync(join(home,'skydive-private','no-voice-pack'),{throwIfNoEntry:false})===undefined){
-   ensureVoicePack(dir,{force:Boolean(hasPython),log:line=>log('voice-pack '+line)})
-    .then(r=>log('voice-pack '+r.status+(r.detail?' '+r.detail:'')))
-    .catch(e=>log('voice-pack error '+(e?.message||e)))
+  const voiceOptedOut=()=>statSync(join(home,'skydive-private','no-voice-pack'),{throwIfNoEntry:false})!==undefined
+  const voiceReady=()=>Boolean(statSync(join(dir,'voice','runtime','python.exe'),{throwIfNoEntry:false})&&statSync(join(dir,'voice','sensevoice','model.int8.onnx'),{throwIfNoEntry:false}))
+  if((!hasPython||!hasSense)&&!voiceOptedOut()){
+   // 主动兜底：断网或连接被掐断时 half 文件留在磁盘上，下次自动续传；这里按 1→2→4→8→16→30 分钟退避重试，
+   // 装好或用户写了 no-voice-pack 就停。全程后台，失败只写日志，不阻塞浮窗。
+   const runVoice=async()=>{
+    let wait=60000
+    for(let i=0;i<24;i++){
+     if(voiceOptedOut()||voiceReady())return
+     try{
+      const force=hasPython&&Boolean(statSync(join(dir,'voice','runtime','python.exe'),{throwIfNoEntry:false}))
+      const r=await ensureVoicePack(dir,{force,log:line=>log('voice-pack '+line)})
+      log('voice-pack '+r.status+(r.detail?' '+r.detail:''))
+      if(r.status!=='failed'||r.detail==='busy')return
+     }catch(e){log('voice-pack error '+(e?.message||e))}
+     await new Promise(r=>setTimeout(r,wait))
+     wait=Math.min(wait*2,30*60000)
+    }
+   }
+   void runVoice()
   }
   const request=join(home,'skydive-open.request')
  const timer=setInterval(()=>{

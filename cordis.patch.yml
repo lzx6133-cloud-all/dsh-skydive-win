@@ -1,3 +1,9 @@
 - insert:
     - id: skydive-panel
       name: dsh-skydive-win
+    # 语音识别服务与 provider：插件不内置模型，识别能力跟着用户 DSH 走。
+    # 取不到（旧版 DSH / 未登录）时自动落回本地 voice-pack，不影响面板启动。
+    - id: skydive-speech-to-text
+      name: "@deepseek-ai/dsh-experimental-speech-to-text"
+    - id: skydive-deepseek-asr
+      name: "@deepseek-ai/dsh-speech-to-text-deepseek"

@@ -13,6 +13,8 @@ partial class PanelApp {
  bool forceCpu;
  TextBlock partialText;
  bool live;
+ bool cloudAsr;
+ string audioKey="";
  StackPanel waveBars;
  string liveLast="";
  long liveAt;
@@ -40,8 +42,27 @@ partial class PanelApp {
   localOption=new MenuItem{Header="本地中文听写（SenseVoice）",IsCheckable=true,IsChecked=enabled,IsEnabled=enabled,
     ToolTip=enabled?"取消勾选可切回 Windows 听写":"需要安装本地识别组件"};
   menu.Items.Add(localOption);
+  menu.Opened+=(o,e)=>RefreshLocalTip();
   localOption.Click+=(o,e)=>{if(WantsStream){localOption.IsChecked=true;State("请先关闭实时语音");return;}EndConversation();StopDictation();CloseWorker();WarmLocal();};
   voiceTimeout.Tick+=(o,e)=>LocalError("识别超时，请重试");
+ }
+ // 语音包还没装好时，右键语音按钮的提示里给出后台下载进度（由主程序写 voice-pack-progress.json）。
+ void RefreshLocalTip(){
+  if(localOption==null||localOption.IsEnabled)return;
+  string tip="需要安装本地识别组件";
+  try{
+   var prog=Path.Combine(asrHome,"voice-pack-progress.json");
+   if(File.Exists(prog)){
+    var txt=File.ReadAllText(prog);
+    var i=txt.IndexOf("\"percent\":",StringComparison.Ordinal);
+    var j=i+10;var k=j;while(i>=0&&k<txt.Length&&char.IsDigit(txt[k]))k++;
+    var pct=i>=0&&k>j?txt.Substring(j,k-j):"0";
+    if(txt.Contains("\"extracting\""))tip="语音包已下完，正在解压…";
+    else if(txt.Contains("\"failed\""))tip="语音包下载中断，稍后自动续传（已下 "+pct+"%）";
+    else tip="语音包后台下载中 "+pct+"%（装好后本地识别自动可用）";
+   }
+  }catch(IOException){}
+  localOption.ToolTip=tip;
  }
  void CloseWorker(){
   var p=recognizer;recognizer=null;device="";
@@ -151,6 +172,24 @@ partial class PanelApp {
   try{output.WriteLine(json.Serialize(new{kind,sid,key,runId,replaces=kind=="replace"?replaceKey:"",text,app=appName,note,fast=Fast}));}
   catch(IOException){key="";send.IsEnabled=true;State("主程序已断开");}
  }
+ // 云端识别：一句一个 WAV，等宿主的 transcribed 回来再走同一条 LiveFinal。
+ void SendAudio(string wav){
+  if(!live||String.IsNullOrEmpty(wav))return;
+  audioKey=Guid.NewGuid().ToString();
+  try{output.WriteLine(json.Serialize(new{kind="transcribe",sid,key=audioKey,wav}));}
+  catch(IOException){cloudAsr=false;LocalError("主程序已断开 · 已切回本地识别");}
+ }
+ void Transcribed(object m){
+  if(S(m,"key")!=audioKey)return;
+  audioKey="";
+  string error=S(m,"error");
+  if(error!=""){
+   cloudAsr=false;StopLive();
+   State("云端识别不可用（"+error+"）· 已切回本地");
+   return;
+  }
+  LiveFinal(S(m,"text"),1f);
+ }
  void LocalError(string reason){
   CloseWorker();
   if(!localActive)return;
@@ -171,7 +210,9 @@ partial class PanelApp {
  }
  void EnsureWorker(){
    if(recognizer==null){
-    var start=new ProcessStartInfo(pythonPath,"-I -B -u -X utf8 asr.py"){
+     // 云端模式只切句、不上本地模型：音频整句交给宿主，走用户 DSH 配的语音服务。
+     var args=cloudAsr?"-I -B -u -X utf8 asr.py --emit-audio":"-I -B -u -X utf8 asr.py";
+     var start=new ProcessStartInfo(pythonPath,args){
      WorkingDirectory=root,UseShellExecute=false,CreateNoWindow=true,
      RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true
     };
@@ -200,10 +241,12 @@ partial class PanelApp {
   try{capturing=false;recognizer.StandardInput.WriteLine("finish");State("本地正在识别…");}
   catch(Exception){LocalError("听写连接已断开");}
  }
- void LocalMessage(object m){
-  string kind=S(m,"kind");
-  if(kind=="ready"){
-   device=S(m,"device")=="cuda"?"GPU":"CPU";
+  void LocalMessage(object m){
+   string kind=S(m,"kind");
+   if(kind=="audio"){SendAudio(S(m,"wav"));return;}
+   if(kind=="transcribed"){Transcribed(m);return;}
+   if(kind=="ready"){
+   device=S(m,"device")=="cuda"?"GPU":S(m,"device")=="cloud"?"云端":"CPU";
     localOption.Header="本地中文听写（SenseVoice）· "+device;
    return;
   }
