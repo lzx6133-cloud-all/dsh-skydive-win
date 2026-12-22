@@ -335,6 +335,7 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
  void ShowWelcome(bool once){
   if(once&&WelcomeSeen())return;
   EndConversation();welcome.Visibility=Visibility.Visible;SyncVoice();
+  try{string version=Ver();UI<TextBlock>("WelcomeTitle").Text=version.Length>0?"Skydive "+version:"Skydive";}catch(Exception){}
   }
  void CloseWelcome(){
   try{Directory.CreateDirectory(Path.GetDirectoryName(welcomeMark));File.WriteAllText(welcomeMark,Ver().Length>0?Ver():"1");}catch(Exception){}
