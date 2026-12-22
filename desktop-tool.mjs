@@ -6,9 +6,10 @@
 // 注册表自己也会校验 schema，工具仍然可用。
 import {createRequire} from 'node:module'
 import {existsSync, statSync} from 'node:fs'
-import {dirname, join} from 'node:path'
+import {dirname, isAbsolute, join} from 'node:path'
 import {homedir} from 'node:os'
 import * as ad from './agent-desktop.mjs'
+import {listInstalled, resolveInstalled} from './installed-apps.mjs'
 
 export const name = 'skydive-desktop'
 export const inject = ['tools']
@@ -114,20 +115,62 @@ async function snapshotWithWindow(app, args, timeoutMs) {
 	return second.ok ? second : first
 }
 
+function looksLikePath(value) {
+	return isAbsolute(value) || /^[A-Za-z]:[\\/]/.test(value) || value.includes('\\') || value.includes('/')
+}
+
+// 把用户/模型写的应用名换成已安装的真实 exe。索引来自开始菜单/桌面快捷方式与
+// App Paths 注册表（见 installed-apps.mjs），模型给出的字符串只用于查表。
+async function locateApp(app) {
+	if (looksLikePath(app)) return {target: app, via: 'path'}
+	const found = await resolveInstalled(app)
+	if (found.ok) return {target: found.entry.target, via: 'index', entry: found.entry}
+	return {target: null, via: null, reason: found.reason, candidates: found.candidates || null, indexError: found.error || null}
+}
+
+// launch：用户明确要求打开应用，直接 headed + --activate（引擎只允许 headed 的 --activate）。
+// focus：先前台/后台各试一次，需要抢焦点时升级 headed；两次都失败时返回第二次的真实错误。
 async function launchOrFocus(kind, app, options) {
 	const limit = options.launchTimeout || options.runTimeout
-	const first = kind === 'launch'
-		? await ad.launch(app, {activate: options.activate, headed: false, timeoutMs: limit})
-		: await ad.focus(app, {headed: false, timeoutMs: limit})
+	if (kind === 'launch') {
+		const located = await locateApp(app)
+		if (!located.target) {
+			// 系统自带程序（notepad / mspaint 等）没有快捷方式，引擎自己能解析 System32 下的裸名；
+			// 只放行纯 ASCII 的裸名，包含路径/空格参数/引号的一律不走这条路。
+			if (located.reason === 'not_found' && /^[A-Za-z0-9 _\-]{1,60}$/.test(app)) {
+				const bare = await ad.launch(app, {activate: true, headed: true, timeoutMs: Math.max(options.runTimeout || 0, 30000)})
+				if (bare.ok) {
+					bare.escalated = 'headed'
+					bare.located = {query: app, target: app, via: 'engine'}
+					return bare
+				}
+				if (bare.error) bare.error.hint = `已安装应用索引里没有「${app}」；可先 action:"list_installed_apps" 看准确名称`
+				return bare
+			}
+			const error = located.reason === 'ambiguous'
+				? {code: 'APP_NAME_AMBIGUOUS', message: `有多个已安装应用都叫「${app}」，请改用完整名称或 exe 路径`, hint: (located.candidates || []).map(c => c.target).join(' | ')}
+				: located.indexError
+					? {code: String(located.indexError.code || 'APP_INDEX_FAILED'), message: String(located.indexError.message || '读取已安装应用列表失败')}
+					: {code: 'APP_NOT_FOUND', message: `已安装应用里没有找到「${app}」`, hint: '先 action:"list_installed_apps" 看准确的名称；找不到就如实告诉用户，不要改用浏览器或下载安装'}
+			return {ok: false, error, elapsedMs: 0}
+		}
+		const opened = await ad.launch(located.target, {activate: true, headed: true, timeoutMs: Math.max(options.runTimeout || 0, 30000)})
+		if (opened.ok) {
+			opened.escalated = 'headed'
+			opened.located = {query: app, target: located.target, via: located.via}
+		} else if (opened.error) {
+			opened.error.hint = opened.error.hint || (located.via === 'index' ? `快捷方式指向 ${located.target}` : '可先 action:"list_installed_apps" 查已安装应用')
+		}
+		return opened
+	}
+	const first = await ad.focus(app, {headed: false, timeoutMs: limit})
 	if (first.ok) return first
 	const code = String(first.error?.code || '')
 	const needsHeaded = code === 'POLICY_DENIED' || /foreground|focus/i.test(String(first.error?.message || ''))
 	if (!needsHeaded) return first
-	const second = kind === 'launch'
-		? await ad.launch(app, {activate: true, headed: true, timeoutMs: Math.max(options.runTimeout || 0, 30000)})
-		: await ad.focus(app, {headed: true, timeoutMs: options.runTimeout})
+	const second = await ad.focus(app, {headed: true, timeoutMs: options.runTimeout})
 	if (second.ok) second.escalated = 'headed'
-	return second.ok ? second : first
+	return second.ok || second?.error ? second : first
 }
 
 function resolveRef(args) {
@@ -162,6 +205,12 @@ async function dispatch(args) {
 	let result = null
 
 	switch (action) {
+		case 'list_installed_apps': {
+			// 已安装索引：参数 refresh 可强制重扫；否则用 12 小时内的缓存（首扫约 1 秒）。
+			const listed = await listInstalled({force: !!args.refresh})
+			result = listed.ok ? {ok: true, data: {apps: listed.apps, stale: listed.stale}} : {ok: false, error: listed.error}
+			break
+		}
 		case 'status':
 			result = await ad.status({timeoutMs: runTimeout})
 			break
@@ -228,9 +277,9 @@ async function dispatch(args) {
 			break
 		}
 		case 'launch':
-			if (!app) return {ok: false, action, error: {code: 'APP_REQUIRED', message: 'launch 需要 app，例如 notepad 或 Weixin.exe'}, elapsedMs: 0}
-			// 无头 launch 不带 --timeout 会等满 30 s，这里显式收紧。
+			if (!app) return {ok: false, action, error: {code: 'APP_REQUIRED', message: 'launch 需要 app：应用名（如 腾讯文档 / QQ / Weixin.exe），会从已安装索引里找到真实路径'}, elapsedMs: 0}
 			result = await launchOrFocus('launch', app, {activate: true, runTimeout, launchTimeout: Math.min(runTimeout, 8000)})
+			if (result?.ok && result.located) result.data = {...(result.data || {}), located: result.located}
 			break
 		case 'focus':
 			if (!app) return {ok: false, action, error: {code: 'APP_REQUIRED', message: 'focus 需要 app'}, elapsedMs: 0}
@@ -265,11 +314,15 @@ async function dispatch(args) {
 	}
 }
 
-const ACTIONS = ['status', 'list_apps', 'list_windows', 'snapshot', 'find', 'click', 'type', 'set_value', 'key', 'scroll', 'launch', 'focus', 'screenshot', 'raw']
+const ACTIONS = ['status', 'list_apps', 'list_installed_apps', 'list_windows', 'snapshot', 'find', 'click', 'type', 'set_value', 'key', 'scroll', 'launch', 'focus', 'screenshot', 'raw']
 
 function present(action, result) {
 	const data = result.data
 	switch (action) {
+		case 'list_installed_apps': {
+			const apps = Array.isArray(data?.apps) ? data.apps : []
+			return {count: apps.length, stale: !!data?.stale, apps: apps.slice(0, 120).map(a => ({name: a.name, target: clamp(a.target, 260)}))}
+		}
 		case 'status':
 			return {
 				version: data?.version || null,
@@ -335,6 +388,8 @@ function present(action, result) {
 				delivery: data?.disposition?.delivery || null,
 				focusReturned: data?.focus_returned ?? null,
 				escalated: result.escalated || null,
+				target: data?.located?.target || null,
+				via: data?.located?.via || null,
 				suggestion: data?.suggestion ? clamp(data.suggestion, 200) : null
 			}
 		case 'focus':
@@ -379,6 +434,8 @@ function summarize(action, output) {
 	switch (action) {
 		case 'list_apps':
 			return (output.apps || []).map(a => a.name).join(', ')
+		case 'list_installed_apps':
+			return [`已安装 ${output.count} 个：` + (output.apps || []).map(a => a.name).filter((v, i, arr) => arr.indexOf(v) === i).slice(0, 120).join('、'), 'launch 的 app 可以直接填上面的名称。'].join('\n')
 		case 'list_windows':
 			return (output.windows || []).map(w => `${w.windowId} ${w.title}${w.focused ? ' (聚焦)' : ''}`).join('\n')
 		case 'snapshot':
@@ -392,7 +449,7 @@ function summarize(action, output) {
 		case 'scroll':
 			return [output.ref ? `ref=${output.ref}` : '', output.delivery ? `delivery=${output.delivery}` : '', output.escalated ? `(已升级 ${output.escalated})` : ''].filter(Boolean).join(' ')
 		case 'launch':
-			return `app=${output.app || ''} pid=${output.pid ?? '-'} ${output.delivery || ''}`.trim()
+			return [`app=${output.app || ''} pid=${output.pid ?? '-'} ${output.delivery || ''}`.trim(), output.target ? `已用本机安装位置：${output.target}` : ''].filter(Boolean).join('\n')
 		case 'focus':
 			return `${output.windowId || ''} ${output.title || ''}`.trim()
 		case 'screenshot':
@@ -423,6 +480,8 @@ function buildTool() {
 			'不要用坐标猜位置，也不要凭记忆复用旧 ref：ref 失效会返回 STALE_REF，此时必须重新 snapshot 再试。',
 			'找元素也可以 action:"find" + target 传元素文字，工具会先 find 再动作；元素文字要尽量完整（截图里看到的按钮名/菜单项名）。',
 			'snapshot 里带 offscreen:true 的节点在屏外，点它必然 ACTION_FAILED，先 scroll 或换元素。',
+			'打开桌面应用只用 action:"launch"：app 传应用名（可先 action:"list_installed_apps" 查本机已安装应用），工具会自动从开始菜单/桌面快捷方式解析出真实可执行文件并启动；切换到已运行的应用用 action:"focus"。',
+			'用户要求打开某个桌面应用时，禁止改用浏览器打开网站、网页搜索、下载安装器或修改系统设置来替代；launch 返回 APP_NOT_FOUND 就如实告诉用户没找到，可以请用户手动打开后再用 focus。',
 			'launch/focus 需要把窗口提到前台时，工具会自动升级为 headed（等同用户明确要求打开/切换）。',
 			'每个动作都是真实界面操作，涉及付款、删除、覆盖、安装、外发时先征得用户同意。'
 		].join(''),
@@ -430,10 +489,11 @@ function buildTool() {
 			action: {
 				type: 'string',
 				required: true,
-				description: '动作：status | list_apps | list_windows | snapshot | find | click | type | key | scroll | launch | focus | screenshot | raw',
+				description: '动作：status | list_apps | list_installed_apps | list_windows | snapshot | find | click | type | key | scroll | launch | focus | screenshot | raw',
 				enum: ACTIONS
 			},
-			app: {type: 'string', description: '应用名或进程名，大小写不敏感，例如 Weixin.exe / notepad / chrome.exe'},
+			app: {type: 'string', description: '应用名、快捷方式名或可执行文件路径，大小写不敏感，例如 腾讯文档 / QQ / Weixin.exe / notepad / D:\\\\App\\\\App.exe。launch 时也接受已安装应用的显示名'},
+			refresh: {type: 'boolean', description: 'list_installed_apps 是否强制重新扫描已安装应用（默认用 12 小时缓存）'},
 			target: {type: 'string', description: '元素 ref（@<snapshot_id>:eN）或元素文字；click / type / scroll / find 用'},
 			text: {type: 'string', description: 'type 要输入的文本；screenshot 时作为保存路径'},
 			keys: {type: 'array', items: {type: 'string'}, description: 'key 用的组合键，例如 ["ctrl+s"] 或 ["return"]'},

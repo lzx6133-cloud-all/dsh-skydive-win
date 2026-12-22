@@ -138,7 +138,8 @@ T('run()：坏二进制不抛，只给结构化错误', noAdapter, async () => {
 // ---------------------------------------------------------------- 3. 工具层
 
 // agent-desktop 的子命令就是 desktop 工具的 action 枚举（见 desktop-tool.mjs 的 ACTIONS）
-const TOOL_ACTIONS = ['status', 'list_apps', 'list_windows', 'snapshot', 'find', 'click', 'type', 'set_value', 'key', 'scroll', 'launch', 'focus', 'screenshot', 'raw']
+// list_installed_apps 是插件自己的动作（读本地快捷方式索引），其余与 agent-desktop 子命令一一对应。
+const TOOL_ACTIONS = ['status', 'list_apps', 'list_installed_apps', 'list_windows', 'snapshot', 'find', 'click', 'type', 'set_value', 'key', 'scroll', 'launch', 'focus', 'screenshot', 'raw']
 
 function fakeContext() {
 	const defs = []
@@ -340,10 +341,10 @@ T('枚举不到才 launch 已知别名', noAdapter, async () => {
 	assert.ok(names().includes('launch'), `没枚举到就得 launch：${names().join(' → ')}`)
 })
 
-T('不认识的 app 不碰适配器', noAdapter, async () => {
+T('非法应用名（路径/分隔符）不碰适配器', noAdapter, async () => {
 	const mod = await instant()
 	const {api, log} = stubApi()
-	const result = await mod.openApp('不存在的应用', api)
+	const result = await mod.openApp('..\\\\不存在的应用', api)
 	assert.equal(result.ok, false)
 	assert.equal(result.outcome, 'unknown_app')
 	assert.deepEqual(log, [])

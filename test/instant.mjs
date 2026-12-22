@@ -16,6 +16,7 @@ function stub(handlers={}){
   focus:async(name,options)=>{calls.push(['focus',name,options]);return (handlers.focus||(()=>bad('APP_NOT_FOUND')))(name)},
   launch:async(name,options)=>{calls.push(['launch',name,options]);return (handlers.launch||(()=>ok({app:name})))()}
  }
+ if(handlers.resolveInstalled)api.resolveInstalled=async name=>{calls.push(['resolveInstalled',name,undefined]);return handlers.resolveInstalled(name)}
  return {api,calls,names:()=>calls.map(c=>c[0])}
 }
 function harness(api){
@@ -33,10 +34,15 @@ const silent=()=>{
 }
 
 test('instant commands are restricted to standalone app names from a fresh user message',async()=>{
- for(const text of ['打开微信发送消息','不对打开微信','打开微信然后点击','先打开微信','打开 微信','打开微信\n请退出','打开程序.exe','打开微信。删除'])assert.equal(instantApp(input(text)),undefined)
+ for(const text of ['打开微信发送消息','不对打开微信','打开微信然后点击','先打开微信','打开微信\n请退出','打开程序.exe','打开微信。删除','打开 https://example.com','打开 C:\\\\Windows\\\\notepad.exe','打开微信 然后 发消息','','打开','切到'])assert.equal(instantApp(input(text)),undefined)
  assert.equal(instantApp(input('帮我打开微信！')),app)
  assert.equal(instantApp(input('打开chrome')),'Chrome')
  assert.equal(instantApp(input('切到记事本')),'记事本')
+ assert.equal(instantApp(input('打开 微信')),app)
+ assert.equal(instantApp(input('打开腾讯文档')),'腾讯文档')
+ assert.equal(instantApp(input('打开 Visual Studio Code')),'Visual Studio Code')
+ assert.equal(instantApp(input('切到 WorkBuddy')),'WorkBuddy')
+ assert.equal(instantApp(input('打开QQ音乐')),'QQ音乐')
  assert.equal(instantApp('打开微信'),undefined)
  const {api,calls}=silent()
  const route=harness(api)
@@ -115,10 +121,70 @@ test('openApp and instantReply stay usable on their own',async()=>{
  assert.equal(result.ok,true)
  assert.equal(result.outcome,'switched')
  assert.equal(instantReply(app,result),'已切到'+app+'。')
- assert.equal((await openApp('不存在',stub().api)).outcome,'unknown_app')
+ assert.equal((await openApp('..\\\\evil',stub().api)).outcome,'unknown_app')
  const missing=stub({listApps:()=>ok({apps:[]}),launch:()=>bad('APP_NOT_FOUND')})
  const lost=await openApp('酷狗音乐',missing.api)
  assert.equal(lost.ok,false)
- assert.equal(lost.outcome,'failed')
+ assert.equal(lost.outcome,'not_found')
  assert.match(instantReply('酷狗音乐',lost),/启动入口/)
+})
+
+test('an installed app that is not running is launched from its real exe path',async()=>{
+ forgetApp('腾讯文档')
+ const {api,calls}=stub({
+  resolveInstalled:()=>({ok:true,entry:{name:'腾讯文档',target:'D:\\\\TencentDocs\\\\TencentDocs.exe'}}),
+  launch:()=>ok({app:'TencentDocs.exe'})
+ })
+ const out=await harness(api)([{...user,content:[{type:'text',text:input('打开腾讯文档')}]}])
+ assert.equal(out.text,'已请求打开腾讯文档。')
+ assert.deepEqual(calls.map(c=>[c[0],c[1]]),[['resolveInstalled','腾讯文档'],['listApps',null],['launch','D:\\\\TencentDocs\\\\TencentDocs.exe']])
+ assert.deepEqual(calls[2][2],{activate:true,headed:true,timeoutMs:20000})
+ forgetApp('腾讯文档')
+})
+
+test('an installed app that is already running is switched to by its exe name',async()=>{
+ forgetApp('腾讯文档')
+ const {api,calls}=stub({
+  resolveInstalled:()=>({ok:true,entry:{name:'腾讯文档',target:'D:\\\\TencentDocs\\\\TencentDocs.exe'}}),
+  listApps:()=>ok({apps:[{name:'TencentDocs.exe'}]}),
+  focus:()=>ok({focused:{id:'w1'}})
+ })
+ const out=await harness(api)([{...user,content:[{type:'text',text:input('打开腾讯文档')}]}])
+ assert.equal(out.text,'已切到腾讯文档。')
+ assert.deepEqual(calls.map(c=>[c[0],c[1]]),[['resolveInstalled','腾讯文档'],['listApps',null],['focus','TencentDocs.exe']])
+ assert.equal(calls.some(c=>c[0]==='launch'),false)
+ forgetApp('腾讯文档')
+})
+
+test('a known installed app reports the real launch error without trying bare aliases',async()=>{
+ forgetApp('腾讯文档')
+ const {api,calls}=stub({
+  resolveInstalled:()=>({ok:true,entry:{name:'腾讯文档',target:'D:\\\\TencentDocs\\\\TencentDocs.exe'}}),
+  launch:()=>bad('LAUNCH_FAILED')
+ })
+ const out=await harness(api)([{...user,content:[{type:'text',text:input('打开腾讯文档')}]}])
+ assert.equal(out.text,'未确认应用是否已打开，请检查窗口。')
+ assert.deepEqual(calls.map(c=>c[0]),['resolveInstalled','listApps','launch'])
+ forgetApp('腾讯文档')
+})
+
+test('an app name missing from the index still reports not found',async()=>{
+ forgetApp('不存在应用')
+ const {api}=stub({resolveInstalled:()=>bad('APP_NOT_FOUND'),launch:()=>bad('APP_NOT_FOUND')})
+ const out=await harness(api)([{...user,content:[{type:'text',text:input('打开不存在应用')}]}])
+ assert.equal(out.text,'没有找到「不存在应用」的启动入口，请确认它已安装，或者先手动打开一次。')
+ forgetApp('不存在应用')
+})
+
+test('a shortcut pointing at a launcher still matches the real running exe',async()=>{
+ forgetApp('腾讯文档')
+ const {api,calls}=stub({
+  resolveInstalled:()=>({ok:true,entry:{name:'腾讯文档',target:'D:\\\\TencentDocs\\\\TencentDocsLauncher.exe'}}),
+  listApps:()=>ok({apps:[{name:'TencentDocs.exe',pid:42}]}),
+  focus:()=>ok({focused:{id:'w9'}})
+ })
+ const out=await harness(api)([{...user,content:[{type:'text',text:input('打开腾讯文档')}]}])
+ assert.equal(out.text,'已切到腾讯文档。')
+ assert.deepEqual(calls.map(c=>[c[0],c[1]]),[['resolveInstalled','腾讯文档'],['listApps',null],['focus','TencentDocs.exe']])
+ forgetApp('腾讯文档')
 })

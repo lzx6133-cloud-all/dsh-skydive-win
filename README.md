@@ -15,9 +15,18 @@
 
 当前开发版本、已发布版本与待办见 [docs/STATUS.md](docs/STATUS.md)，逐版改动见 [docs/CHANGELOG.md](docs/CHANGELOG.md)。
 
+## 3.1.7 打开应用走本机安装索引
+
+- 问题：说“打开腾讯文档 / WorkBuddy”时，模型拿不到可靠的应用路径，只能猜；`desktop launch` 无头模式带 `--activate` 会被 agent-desktop 以 `POLICY_DENIED` 拒绝，于是模型曾被带进浏览器搜索或去下载安装器。
+- 新增 `installed-apps.mjs`：扫描开始菜单（当前用户 + 所有用户）、桌面（当前用户 + 公共）、任务栏固定项里的 `.lnk` 目标，以及注册表 `App Paths`；只保留真实存在且以 `.exe` 结尾的目标，按“显示名 + 真实路径”去重，索引缓存在 `~/.dsh/skydive-private/app-index.json`，有效期 12 小时，本机约 200 个应用扫描 1 秒左右。可用 `SKYDI_APP_INDEX` 指定索引文件、`SKYDI_APP_ROOTS` 追加扫描目录。
+- `desktop` 工具新增 `action:"list_installed_apps"`（`refresh:true` 可强制重扫）；`launch` 的 `app` 可传显示名/快捷方式名/exe 路径，工具先查索引再交给 agent-desktop，打开时一律 `--headed`（会前台弹出目标应用）；`focus` 切换已有窗口。找不到时返回 `APP_NOT_FOUND` 并提示先查 `list_installed_apps`、如实告知用户，工具说明同时明确禁止用浏览器打开网址、网页搜索或下载安装器冒充打开桌面应用，禁止未经同意安装/更新或改系统设置。名称命中多个应用时返回 `APP_NAME_AMBIGUOUS` 并列出候选路径。
+- 修复 `launch`/`focus` 的重试逻辑：第一次无头被拒后重试成功则正常返回；两次都失败则返回第二次的真实错误，不再上报第一次的 `POLICY_DENIED`。
+- 即时通道（说出“打开/启动/切到/切换到 <应用名>”）不再局限于九个预设应用，改为查本机安装索引：应用已在运行就切到它（快捷方式指向 `…Launcher.exe` 时也能匹配到真实的 `TencentDocs.exe` 等进程名），没运行就用解析出的真实 exe 路径启动；索引里找不到则回“没有找到启动入口”，不再按预设别名乱试。多步指令、带条件的句子仍走模型流程。
+- 验证：`test/instant.mjs` + `test/apps.mjs` 20/20，`test/protocol.mjs` + `test/modes.mjs` 34/34，`test/desktop.mjs` 17 过 1 项待办；用探针 exe 走真实 agent-desktop 验证了“索引 → 解析 → 启动”全链路（`via:"index"`、`escalated:"headed"`），未知应用如实报 `APP_NOT_FOUND`。
+
 ## 3.0.0 操控层换成 desktop 工具
 
-- 不再依赖内置 `cua` 或 PTC 脚本模式：浮窗给模型的是一等公民工具 `desktop`（`snapshot / find / click / set_value / key / scroll / launch / focus / screenshot / raw`），底层走 agent-desktop 1.4.1，一律后台语义投递，不抢焦点、不移动鼠标。
+- 不再依赖内置 `cua` 或 PTC 脚本模式：浮窗给模型的是一等公民工具 `desktop`（`snapshot / find / click / set_value / key / scroll / launch / focus / list_installed_apps / screenshot / raw`），底层走 agent-desktop 1.4.1，默认后台语义投递，不抢焦点、不移动鼠标；只有明确要打开或切换应用时才用 `launch`/`focus`（由 agent-desktop 负责切到前台）。
 - 输入文字用 `set_value`（`Win32.EM_REPLACESEL`，回执 `delivered_verified`）；无头状态下 `type` 会被策略拒绝，所以文本输入优先走 `set_value`。
 - 元素 ref 形如 `@<snapshot_id>:eN`，失效返回 `STALE_REF`，必须重新 snapshot；屏外节点标 `offscreen:true`，点它必然 `ACTION_FAILED`。
 - 私有状态目录固定为 `~/.dsh/skydive-private/agent-desktop`，首次使用由 agent-desktop 自己创建（预建目录会让 `state_root_privacy.ok=false`）。
@@ -25,7 +34,7 @@
 
 ## 2.9.1 常用指令加速
 
-- 单独说“打开微信”“启动记事本”等明确指令时，浮窗的 SDK 进程本地生成调用计划，交给 DSH 的 `desktop` 工具、由 agent-desktop 执行（先 snapshot 取 `@ref` 再点击，默认后台、不抢焦点）。正常请求应用授权。同名应用不唯一时会提示核对，拒绝后不会自动重试。支持微信、记事本、计算器、画图、QQ、Edge、Chrome、网易云音乐和酷狗音乐。
+- 单独说“打开微信”“启动记事本”“打开腾讯文档”等明确指令时，浮窗的 SDK 进程本地直接调用 `desktop` 工具的 `launch`/`focus`，由 agent-desktop 执行，正常请求应用授权。3.1.7 起不再局限于九个预设应用：任何能从本机开始菜单、桌面快捷方式或 App Paths 注册表解析到的已安装应用都可以直接点名打开。同名应用不唯一时会提示核对，拒绝后不会自动重试。
 - 多步任务、带偏好的指令、恢复任务和不支持的工具环境沿用原处理流程。引导模式下，明确点名一个唯一可见控件可直接定位，仍由用户点击。
 - 实时听写按 30 毫秒读取音频，每 150 毫秒尝试增量识别。实际速度取决于设备、语速、软件启动时间和网络。
 - 用 node test/instant-sdk.mjs . 测试决策耗时。测试用真实 SDK 和本地模拟模型，比较同一请求生成相同工具参数的时间，不操作真实窗口，不计入语音输入、冷启动、授权和应用启动时间。

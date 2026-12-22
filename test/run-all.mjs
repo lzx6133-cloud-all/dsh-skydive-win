@@ -46,10 +46,10 @@ const add = spec => (steps.push(spec), spec)
 
 // 1) 单元测试：protocol / modes / instant
 add({
-  label: 'node --test test/protocol.mjs test/modes.mjs test/instant.mjs',
+  label: 'node --test test/protocol.mjs test/modes.mjs test/instant.mjs test/apps.mjs',
   cmd: process.execPath,
-  args: ['--test', 'test/protocol.mjs', 'test/modes.mjs', 'test/instant.mjs'],
-  files: ['test/protocol.mjs', 'test/modes.mjs', 'test/instant.mjs'],
+  args: ['--test', 'test/protocol.mjs', 'test/modes.mjs', 'test/instant.mjs', 'test/apps.mjs'],
+  files: ['test/protocol.mjs', 'test/modes.mjs', 'test/instant.mjs', 'test/apps.mjs'],
   timeout: 300000,
 })
 
