@@ -8,5 +8,10 @@
     # DSH 安装目录里加载自带模块，与宿主共用同一份 cordis 实例。
     - id: skydive-speech-to-text
       name: "dsh-skydive-win/speech-to-text"
+      # 官方 SpeechToText 的 Config 把 defaultProvider 声明为必填；直接挂载
+      # 不传 config 会校验失败，整行 fiber failed，插件卡片就显示「异常」。
+      config:
+        defaultProvider: auto
+        autoOrder: [deepseek-asr]
     - id: skydive-deepseek-asr
       name: "dsh-skydive-win/speech-to-text-deepseek"

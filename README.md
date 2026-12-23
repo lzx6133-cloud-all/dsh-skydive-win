@@ -15,6 +15,13 @@
 
 当前开发版本、已发布版本与待办见 [docs/STATUS.md](docs/STATUS.md)，逐版改动见 [docs/CHANGELOG.md](docs/CHANGELOG.md)。
 
+## 3.1.8 修复插件列表仍显示「异常」
+
+- 根因：本包在 `cordis.patch.yml` 里额外挂了宿主自带的 `SpeechToText` 服务，但没给它传 `config`。官方服务类把 `defaultProvider` 声明为必填，Cordis 校验直接抛 `ValidationError: invalid config: $.defaultProvider missing required value`，该行 fiber 变为 `failed`；依赖它的 DeepSeek ASR provider 行停在 `pending (waiting for service: speechToText)`。DSH 插件管理器只要看到本包任意一行 `failed` 就会把整张卡片标成「异常」——即使浮窗主进程其实已经正常加载。
+- 修复：给 `skydive-speech-to-text` 补上官方语音输入 bundle 同款配置 `defaultProvider: auto`、`autoOrder: [deepseek-asr]`。这一次不需要重编浮窗 exe，只改了声明文件。
+- 验证：用 Electron-as-Node 在隔离的 `DSH_HOME` 里无头启动一份拷贝的 desktop profile。修复前启动警告 `4 entries did not activate`，其中两条就是 `skydive-speech-to-text`（ValidationError）和 `skydive-deepseek-asr`（pending）；修复后警告只剩拷贝环境里另外两个第三方包的问题，`skydive` 三行全部激活。之前 3.1.6/3.1.7 的「换成本包子路径」解决了模块找不到的问题，但没触及这层配置校验，所以异常徽标一直挂着。
+- 更新到 3.1.8 后重启一次 DSH 即可；已安装旧版的用户升级后也会消失。
+
 ## 3.1.7 打开应用走本机安装索引
 
 - 问题：说“打开腾讯文档 / WorkBuddy”时，模型拿不到可靠的应用路径，只能猜；`desktop launch` 无头模式带 `--activate` 会被 agent-desktop 以 `POLICY_DENIED` 拒绝，于是模型曾被带进浏览器搜索或去下载安装器。
