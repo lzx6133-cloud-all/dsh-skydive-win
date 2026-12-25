@@ -1,5 +1,6 @@
 // SDK-side observer. Never serialize CUA arguments or input events.
 import {installInstant} from './instant.mjs'
+import {createHostBridge} from './provider-bridge.mjs'
 import {randomUUID} from 'node:crypto'
 const labels={click:'点击',drag:'拖动',mouseMove:'移动指针',scroll:'滚动',pressKey:'按键',typeText:'输入文本',paste:'粘贴',setValue:'填写内容',activate:'激活窗口',show:'显示窗口',launchApp:'启动应用',screenshot:'截取窗口',getScreenshot:'截取窗口',getAXState:'读取界面',getState:'查看桌面',windows:'查看窗口',apps:'查看应用'}
 // agent-desktop 的动作表：面板每一步都要有中文名和应用名，否则只剩一行“操控电脑”。
@@ -73,10 +74,40 @@ export function observe(ctx,write){
    ack({op:msg.op,ok:false,reason:String(error?.message||error).slice(0,160),id:msg.id})
   }
  }
-  process.on('message',message=>{control(message,payload=>{try{process.send(payload)}catch{}}).catch(error=>{
+  // 模型调用借用主进程的 llm 服务。它在 SDK 内只占一个内部路由；
+  // 用户真正选中的 provider/model 由父进程在转发时还原，子进程从不接触凭据。
+  const bridge=process.send?createHostBridge({send:payload=>{
+   if(!process.connected)throw new Error('主窗口连接已断开')
+   process.send(payload,error=>{if(error)bridge?.disconnect()})
+  }}):null
+  let bridgeRegistered=false
+  const attachLLM=scope=>{
+   if(bridgeRegistered||!bridge)return
+   try{
+    const service=scope?.get?.('llm')??scope?.llm??ctx.get?.('llm')
+    if(typeof service?.registerAdapter!=='function')return
+    service.registerAdapter([bridge.provider],bridge.adapter)
+    bridgeRegistered=true
+   }catch(error){write({code:'SKYDIVE_BRIDGE_REGISTER_FAILED',message:String(error?.message||error).slice(0,160)})}
+  }
+  attachLLM(ctx)
+  if(!bridgeRegistered&&typeof ctx.inject==='function'){
+   try{ctx.inject(['llm'],scope=>attachLLM(scope))}catch{}
+  }
+  const onMessage=message=>{
+   if(bridge?.handleMessage(message))return
+   control(message,payload=>{try{process.send(payload)}catch{}}).catch(error=>{
    try{process.send({op:message?.op,ok:false,reason:'control-failed: '+String(error?.message||error).slice(0,120),id:message?.id})}catch{}
-  })})
- process.on('disconnect',()=>{})
+   })
+  }
+  process.on('message',onMessage)
+  const onDisconnect=()=>bridge?.disconnect()
+  process.on('disconnect',onDisconnect)
+  ctx.effect?.(()=>()=>{
+   process.off('message',onMessage)
+   process.off('disconnect',onDisconnect)
+   bridge?.dispose()
+  })
 }
 export function apply(ctx){
  const emit=payload=>process.stderr.write('SKYDIVE_EVENT '+JSON.stringify(payload)+'\n')

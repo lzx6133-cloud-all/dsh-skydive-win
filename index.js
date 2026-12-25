@@ -9,6 +9,7 @@ import {chooseControl,exactControl} from './guide.mjs'
 import {quickChoice,defaultSelection} from './config.mjs'
 import {DesktopTask} from './desktop.mjs'
 import {ensureVoicePack} from './voice-pack.mjs'
+import {mountSpeech,speechBridgeState,hostSpeechService} from './speech-bridge.mjs'
 const dir=fileURLToPath(new URL('.',import.meta.url))
 // 长轮询等的是「有东西可说」而不是定时器；状态由 post 唤醒，空闲时一条都不多发。
 const WAIT_MS=15000
@@ -101,7 +102,7 @@ export function apply(ctx){
    * 面板只送来一整句 16 kHz 单声道 PCM16 WAV。取不到服务就明确回报，面板落回本地。
    */
   function speechService(){
-   try{return ctx.speechToText??null}catch{return null}
+   return hostSpeechService(ctx)
   }
   async function transcribe(wav,done){
    const result=await transcribeWith(speechService(),wav)
@@ -109,7 +110,7 @@ export function apply(ctx){
   }
  function status(){return panel?(visible?'visible':'hidden'):'off'}
  function reset(label){
-  lastSend=null;task?.close();task=new DesktopTask(post,model,log);task.state(label)
+  lastSend=null;task?.close();task=new DesktopTask(post,model,log,()=>llm);task.state(label)
  }
  function control(op){
   if(closed)return
@@ -133,8 +134,8 @@ export function apply(ctx){
   }
   p.on('error',cleanup);p.on('exit',cleanup)
   if(!task)reset('就绪');else task.state('就绪')
-  // 云端识别能力必须排在带 sid 的首条状态消息之后：面板靠第一条消息里的 sid 对齐会话，顺序反了会丢指令。
-  post({kind:'asr',cloud:Boolean(speechService())})
+   // 云端识别能力必须排在带 sid 的首条状态消息之后：面板靠第一条消息里的 sid 对齐会话，顺序反了会丢指令。
+   post(speechNotice())
    createInterface({input:p.stdout}).on('line',line=>{
      if(panel!==p||closed)return
      let cmd;try{cmd=JSON.parse(line)}catch{return}
@@ -250,6 +251,17 @@ export function apply(ctx){
       else reset('就绪')
    })
  }
+  // 宿主语音是可选增强：探测/挂载失败只记日志、回报 degraded，面板落回本地识别；
+  // 不把宿主私有模块写进 cordis.patch.yml，插件卡片不会因此显示「异常」。
+  function speechNotice(){
+   const s=speechBridgeState()
+   return {kind:'asr',cloud:s.phase==='ready'&&Boolean(speechService()),degraded:s.phase==='degraded',reason:s.reason||''}
+  }
+  void mountSpeech(ctx,s=>{
+   if(s.phase==='degraded')log('speech-degraded '+s.reason)
+   else if(s.phase==='ready')log('speech-ready')
+   if(panel&&!closed&&(s.phase==='degraded'||s.phase==='ready'))post(speechNotice())
+  })
   log('sidebar-ready')
   // 轻量包不带识别运行时：缺 voice/ 就后台拉一次语音包，失败只写日志，绝不阻塞浮窗。
   // 2.4 起同时检查 SenseVoice 模型：老用户装着 2.3 的 Whisper 包时也会补拉一次。

@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {DesktopTask,fold} from '../desktop.mjs'
+import {DesktopTask,fold,modelErrorMessage} from '../desktop.mjs'
 
 /** 假子进程：只记录写出去的 JSON-RPC 行，其余方法给空实现。 */
 function harness(){
@@ -140,6 +140,36 @@ test('长回复折叠且保留尾段',()=>{
  assert.ok(state.reply.length<5000)
  assert.ok(state.reply.includes('已折叠'))
  assert.ok(fold('短').length===1)
+})
+
+test('模型错误：WorkBuddy 凭据失效时显示重新登录指引，不倾倒整段错误 JSON',()=>{
+ const reason={kind:'error',error:{status:401,code:'AUTH',type:'not_signed_in',message:'401: {"message":"WorkBuddyCredentialRejectedError: workbuddy: credential rejected (http 401). Credential used: file /home/demo/private/auth.json expires 2026-11-20, source desktop. Re-sign in to the WorkBuddy desktop app.","type":"not_signed_in","code":"not_signed_in"}'}}
+ const text=modelErrorMessage(reason)
+ assert.match(text,/WorkBuddy 登录已失效或被拒绝（HTTP 401）/)
+ assert.match(text,/重新登录/)
+ assert.ok(!text.includes('/home/demo/private'))
+ assert.ok(text.length<160)
+})
+
+test('模型错误：其他 provider 的限流、普通错误与敏感字段分别处理',()=>{
+ const limited=modelErrorMessage({kind:'error',error:{status:429,message:'Too Many Requests; api_key=secret-value-123'}})
+ assert.match(limited,/HTTP 429/)
+ assert.match(limited,/额度/)
+ assert.ok(!limited.includes('secret-value-123'))
+ assert.equal(modelErrorMessage({kind:'error',error:{message:'provider does not support reasoning effort "ultra"'}}),'模型服务返回错误：provider does not support reasoning effort "ultra"')
+ assert.equal(modelErrorMessage({kind:'error'}),'操作失败，请检查模型连接或授权。')
+})
+
+test('模型错误：失败的 turn/end 会展示真实原因，而不是总是显示通用文案',()=>{
+ const {task,posted}=harness()
+ task.busy=true
+ task.receive({method:'session.event',params:{event:{type:'turn/end',data:{turn:1,reason:{kind:'error',error:{status:401,code:'AUTH',type:'not_signed_in',message:'401: {"message":"WorkBuddyCredentialRejectedError: rejected","type":"not_signed_in"}'}}}}}})
+ clearTimeout(task.watch)
+ task.state()
+ const state=posted.filter(m=>m.kind==='state').at(-1)
+ assert.equal(task.turnError,true)
+ assert.match(task.reply,/WorkBuddy.*重新登录/)
+ assert.match(state.reply,/HTTP 401/)
 })
 
 test('提示词看门狗会收尾而不是一直转圈',async()=>{

@@ -1,6 +1,6 @@
 {
   "name": "dsh-skydive-win",
-  "version": "3.1.8",
+  "version": "3.1.11",
   "description": "Windows 电脑助手，操控层基于 agent-desktop（元素级 ref，不抢焦点），支持实时语音操控（边操作边补指令、随时打断）、本地听写、GPU 加速和独立授权。首次启用自动下载 SenseVoice 识别包。",
   "type": "module",
   "icon": "./whale-256.png",
@@ -31,8 +31,7 @@
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
-    "./speech-to-text": "./speech-to-text.mjs",
-    "./speech-to-text-deepseek": "./speech-to-text-deepseek.mjs",
+    "./speech-bridge": "./speech-bridge.mjs",
     "./package.json": "./package.json"
   },
   "files": [
@@ -46,9 +45,9 @@
     "agent-desktop.mjs",
     "desktop-tool.mjs",
     "observer.mjs",
+    "provider-bridge.mjs",
     "speech-bundled.mjs",
-    "speech-to-text.mjs",
-    "speech-to-text-deepseek.mjs",
+    "speech-bridge.mjs",
     "voice-pack.mjs",
     "asr.py",
     "voice-requirements.txt",

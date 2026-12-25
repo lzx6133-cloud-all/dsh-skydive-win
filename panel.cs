@@ -209,6 +209,12 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
         localOption.IsEnabled=true;localOption.IsChecked=true;
         localOption.Header="中文听写（云端 · 跟随 DSH 配置）";
       }
+      // 宿主语音只是可选增强：挂载失败时主程序会回报 degraded，面板继续用本地识别并说明原因。
+      if(true.Equals(Get(m,"degraded"))){
+        string why=S(m,"reason");
+        State(Dictating()?"云端语音不可用 · 继续使用本地识别":(localOption!=null&&localOption.IsEnabled)?"云端语音不可用 · 已降级为本地识别":"云端语音不可用 · 可右键语音按钮查看原因");
+        if(localOption!=null)localOption.ToolTip="云端语音暂不可用"+(String.IsNullOrWhiteSpace(why)?"":"："+why);
+      }
       return;
     }
     if(S(m,"kind")=="ack"){

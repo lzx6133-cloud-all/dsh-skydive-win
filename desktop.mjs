@@ -3,6 +3,7 @@ import {createInterface} from 'node:readline'
 import {randomUUID} from 'node:crypto'
 import {prepare,node,nodeEnv,cli,work} from './config.mjs'
 import {policy} from './instant.mjs'
+import {HOST_BRIDGE_PROVIDER,proxyLLMStream,proxyLLMResolve} from './provider-bridge.mjs'
 // 提示词超过这个时间没有任何事件，就认为模型或连接卡死，主动收尾，避免浮窗永远停在“正在处理…”。
 const PROMPT_TIMEOUT=Number(process.env.SKYDIVE_PROMPT_TIMEOUT_MS)||600000
 const MAX_REPLY=4000
@@ -26,8 +27,10 @@ export function activity(data){
  return {icon:'tool',label:Object.hasOwn(labels,name)?labels[name]:'调用 '+name.slice(0,34)}
 }
 export class DesktopTask{
- constructor(post,model,log=()=>{}){
-  this.post=post;this.choice=model;this.log=log;this.sid='session-'+randomUUID()
+ constructor(post,model,log=()=>{},hostLLM=()=>null){
+  this.post=post;this.choice=model;this.log=log;this.hostLLM=hostLLM;this.sid='session-'+randomUUID()
+  // 每个模型请求都归本次子进程所有；取消、退出、替换会话时一起中止。
+  this.modelRequests=new Map()
   this.runId='';this.paused=false;this.recheck=false;this.revision=0
   this.questions=[];this.reply='';this.status='就绪'
    this.resume=false;this.resumePending=false;this.prompted=false;this.stderr=''
@@ -94,6 +97,8 @@ export class DesktopTask{
  shutdown(keep){
   clearTimeout(this.timeout);clearTimeout(this.watch)
   clearTimeout(this.waitingFence);this.waitingFence=null
+  for(const controller of this.modelRequests.values())controller.abort()
+  this.modelRequests.clear()
    this.steerPending.clear();this.paused=false;this.recheck=false;this.autoAllowed=false;this.resumePending=false;this.quiet=false
   const p=this.child;this.child=null;this.ready=false;this.busy=false;this.questions=[];this.pending.clear();this.finishOpenSteps();this.warming=false;this.finished=false
   if(p){
@@ -159,7 +164,11 @@ export class DesktopTask{
   }
   /** 子进程 observer 的回执：steer 失败就退化成排队，避免话被吞掉。 */
   onMessage(message,p=this.child){
-   if(!p||this.child!==p||!message||message.op!=='steer')return
+   if(!p||this.child!==p||!message||typeof message!=='object')return
+   if(message.op==='llm-cancel'){this.cancelModel(message.id);return}
+   if(message.op==='llm-start'){this.startModel(message,p);return}
+   if(message.op==='llm-resolve'){this.resolveModel(message,p);return}
+   if(message.op!=='steer')return
    const text=this.steerPending.get(message.id)
    this.steerPending.delete(message.id)
    if(message.ok||!text)return
@@ -169,6 +178,37 @@ export class DesktopTask{
    }
    if(message.reason==='no-session')this.instead(text)
    else this.state('补充指令未送达 · 请重说')
+  }
+  /** 把 child 的模型请求换成用户在 UI 真正选中的 provider，交给主进程的通用 llm 服务。 */
+  emitModel(payload,p){
+   if(!p||this.child!==p||!p.connected)return false
+   try{p.send(payload,error=>{if(error)this.cancelModel(payload.id)});return true}catch{return false}
+  }
+  cancelModel(id){
+   const key=String(id??''),controller=this.modelRequests.get(key)
+   if(!controller)return
+   this.modelRequests.delete(key);controller.abort()
+  }
+  async hostService(){try{return await this.hostLLM?.()}catch{return null}}
+  startModel(message,p){
+   const id=String(message.id??'')
+   if(!id||this.modelRequests.has(id))return
+   const controller=new AbortController();this.modelRequests.set(id,controller)
+   void (async()=>{
+    try{
+     const llm=await this.hostService()
+     await proxyLLMStream(llm,this.choice?.provider,id,message.options,controller.signal,payload=>this.emitModel(payload,p))
+    }finally{if(this.modelRequests.get(id)===controller)this.modelRequests.delete(id)}
+   })()
+  }
+  async resolveModel(message,p){
+   const id=String(message.id??'')
+   if(!id||this.modelRequests.has(id))return
+   const controller=new AbortController();this.modelRequests.set(id,controller)
+   try{
+    const llm=await this.hostService()
+    await proxyLLMResolve(llm,this.choice?.provider,String(message.model??''),id,controller.signal,payload=>this.emitModel(payload,p),HOST_BRIDGE_PROVIDER)
+   }finally{if(this.modelRequests.get(id)===controller)this.modelRequests.delete(id)}
   }
   /** 用户点“停止”：只结束子进程，保留会话 id，下次发送时 session/resume 接回同一段对话。 */
  stop(immediate=false){
@@ -230,8 +270,10 @@ export class DesktopTask{
  }
  start(){
   this.observing=false;this.fenced=false
-  const {patch,...choice}=prepare(this.choice)
-  const cwd=this.choice?.cwd||work;this.choice={...choice,cwd}
+  const {patch,provider,model,reasoningEffort}=prepare(this.choice)
+  const cwd=this.choice?.cwd||work;this.choice={provider,model,reasoningEffort,cwd}
+  // 子进程只认识桥接别名；真正的 provider 留在本进程，由模型请求按用户当次选择还原。
+  const childChoice=childModelChoice(this.choice)
   // ipc 通道给子进程里的 observer 用（steer/cancel）；profile 可用 SKYDIVE_PROFILE 覆盖，默认仍是精简的 sdk。
   const profile=process.env.SKYDIVE_PROFILE||'sdk'
   const p=this.child=spawn(node,[cli,'--profile',profile,'--patch',patch],{cwd,windowsHide:true,stdio:['pipe','pipe','pipe','ipc'],env:{...nodeEnv,SKYDIVE_RECHECK:this.recheck?'1':'0'}})
@@ -252,7 +294,7 @@ export class DesktopTask{
    try{this.operation(JSON.parse(line.slice(14)))}catch{}
   })
   createInterface({input:p.stdout}).on('line',line=>this.handleLine(line,p))
-  this.rpc('init','initialize',{cwd,...choice,approvalRequests:true,capabilities:{userQuestions:true}})
+  this.rpc('init','initialize',{cwd,...childChoice,approvalRequests:true,capabilities:{userQuestions:true}})
  }
  /** 单一入口处理子进程输出，便于脱离真实进程做协议回归测试。 */
  handleLine(line,p=this.child){
@@ -383,7 +425,11 @@ prompt(){
    const answer=d.message.content.filter(x=>x.type==='text').map(x=>x.text).join('\n')
    if(answer)this.reply=fold(answer,MAX_REPLY),this.state()
   }
-  if(e.type==='turn/end'&&d.reason?.kind==='error'&&!this.reply)this.reply='操作失败，请检查模型连接或授权。'
+  if(e.type==='turn/end'&&d.reason?.kind==='error'&&!this.reply){
+   const failure=d.reason.error
+   if(failure&&typeof failure==='object')this.log('model-error '+String(failure.status||'unknown')+' '+String(failure.code||failure.type||'unknown').slice(0,40))
+   this.reply=modelErrorMessage(d.reason)
+  }
  }
  ask(){
   const req=this.questions[0]
@@ -426,6 +472,46 @@ prompt(){
   if(result){this.write({id:req.id,result});this.questions.shift()}
   this.ask()
  }
+}
+
+/** SDK 子进程用固定别名启动；用户选择的真实 provider 仅在主程序侧使用。 */
+export function childModelChoice(choice){
+  return {...choice,provider:HOST_BRIDGE_PROVIDER}
+}
+
+/**
+ * A failed model turn carries the provider's real error in `reason.error`.
+ * Keep the actionable part, redact likely secrets and never dump the full
+ * credential path or a large JSON body into the floating bubble.
+ */
+export function modelErrorMessage(reason){
+ const failure=reason?.error??reason?.failure??reason
+ const object=failure&&typeof failure==='object'?failure:{}
+ const raw=typeof failure==='string'?failure:String(object.message||object.error?.message||'')
+ let detail={}
+ const start=raw.indexOf('{')
+ if(start>=0){
+  const end=raw.lastIndexOf('}')
+  if(end>start)try{
+   const parsed=JSON.parse(raw.slice(start,end+1))
+   if(parsed&&typeof parsed==='object')detail=parsed
+  }catch{}
+ }
+ const status=Number(object.status||object.statusCode||detail.status||0)||0
+ const signal=[object.code,object.type,detail.code,detail.type,detail.message,raw].filter(Boolean).join(' ')
+ if(/not_signed_in|WorkBuddyCredentialRejected/i.test(signal)||(/workbuddy/i.test(signal)&&/401|reject|expired|signed.?in|credential/i.test(signal))){
+  return 'WorkBuddy 登录已失效或被拒绝'+(status?'（HTTP '+status+'）':'')+'。请在 WorkBuddy 桌面端重新登录，再回到浮窗重新选择该账号。'
+ }
+ let text=typeof detail.message==='string'?detail.message:/^[\[{]/.test(raw.trim())?'':raw
+ text=String(text).replace(/^[A-Za-z_$][\w$]*Error:\s*/,'').replace(/\b(?:sk|rk|pk)-[A-Za-z0-9_-]{8,}\b/g,'[密钥已隐藏]').replace(/(Bearer\s+)[A-Za-z0-9._~+\/-]{8,}/gi,'$1[已隐藏]').replace(/((?:api[_-]?key|access[_-]?token|refresh[_-]?token|authorization)\s*[=:]\s*)[^\s,;&"']+/gi,'$1[已隐藏]').replace(/[\x00-\x1f\x7f]+/g,' ').replace(/\s+/g,' ').trim()
+ const suffix=status===402?' 请检查该模型的账户余额或额度。':status===429?' 请检查该模型的额度，或稍后重试。':status===401||status===403?' 请重新登录对应账号或更新该 provider 的 API Key。':''
+ let hint=''
+ if(text)hint=(status?'模型服务返回错误（HTTP '+status+'）：':'模型服务返回错误：')+text
+ else if(status===402)hint='模型服务余额不足（HTTP 402）。'+suffix
+ else if(status===429)hint='模型服务限流或额度已用尽（HTTP 429）。'+suffix
+ else if(status===401||status===403)hint='模型服务鉴权失败（HTTP '+status+'）。'+suffix
+ else hint='操作失败，请检查模型连接或授权。'
+ return (hint+(suffix&&text?suffix:'')).slice(0,420)
 }
 /** 面板一屏放不下长回复：保留开头，明确标注截掉了多少字，避免看起来像完整答案。 */
 export function fold(text,max=MAX_REPLY){

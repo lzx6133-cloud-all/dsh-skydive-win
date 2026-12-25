@@ -117,6 +117,9 @@ test('desktop tool exposes list_installed_apps and refuses ambiguous or unknown 
 	assert.match(spec.parameters.action.description, /list_installed_apps/)
 	assert.match(spec.description, /禁止改用浏览器/)
 	assert.equal(typeof spec.parameters.refresh, 'object')
+	// description 是工具 schema 的保留说明字段；同名参数会被转成对象说明，provider 会拒绝整轮请求。
+	assert.equal(Object.hasOwn(spec.parameters, 'description'), false)
+	assert.equal(spec.parameters.reason.type, 'string')
 
 	const listed = await spec.execute({action: 'list_installed_apps'})
 	assert.equal(listed.ok, true)

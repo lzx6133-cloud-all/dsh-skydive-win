@@ -17,6 +17,13 @@ function roots() {
   //   DeepSeek Harness.exe --expose-internals <...>/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/index.js <...>/dsh <profile> ...
   for (const a of process.argv) {
     if (typeof a !== 'string') continue;
+    // Plain `dsh` CLI installs (npm/pnpm) look like
+    //   <prefix>/node_modules/@deepseek-ai/dsh/lib/bin.js
+    // or <prefix>/node_modules/@deepseek-ai/dsh-desktop-host/lib/index.js.
+    // The first ".../dsh/" in such a path is the package itself, not the
+    // installation root, so anchor on node_modules/@deepseek-ai instead.
+    const pkg = /^(.*?)[\\/]node_modules[\\/]@deepseek-ai[\\/]/i.exec(a);
+    if (pkg) out.push(pkg[1]);
     const m = /^(.*?[\\/]dsh)(?=[\\/]|$)/i.exec(a);
     if (m && /node_modules|[\\/]app\.asar[\\/]/i.test(a)) out.push(m[1]);
   }

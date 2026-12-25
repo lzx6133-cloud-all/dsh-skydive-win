@@ -33,16 +33,13 @@ export function prepare(choice){
  const {section,yaml}=readProfile()
  const defaultModel=section('agent-default-model')?.config
  const source=choice?.provider&&choice.model?choice:defaultModel
- if(!source?.provider||!source?.model)throw Error('没有可用的模型配置：请先在主程序里选好模型（agent-default-model 或自定义 provider）。')
+ if(!source?.provider||!source?.model)throw Error('没有可用的模型配置：请先在主程序里选好模型。')
  const {provider,model,reasoningEffort}=source
  const cua=section('ui-cua')
  const enabled=cua?.disabled!==true&&cua?.config?.enabled!==false
- const config=section('llm-pi-ai')?.config?.providers?.[provider]
- if(!config)throw Error('浮窗暂不支持当前模型（provider: '+(provider||'未指定')+'）：只支持在主程序里配置为 llm-pi-ai 自定义 provider 的模型。')
  const patches=[]
- const {baseURL,models,apiKeyEnv,api}=config
- if(!apiKeyEnv||!/^[A-Z_0-9]+$/.test(apiKeyEnv))throw Error('模型 '+provider+' 使用凭据引用而非环境变量（apiKeyEnv），浮窗暂不支持。')
- patches.push({id:'llm-pi-ai',config:{providers:{[provider]:{baseURL,models,apiKeyEnv,api}}}})
+ // 模型不再复制到 SDK 子进程：observer 通过 IPC 借用主进程的 llm 服务，
+ // 所以任何在主程序里注册并能调用的 provider（内置、账号、自定义、第三方插件）都原样可用。
  patches.push({id:'session-persistence-jsonl',config:{root:join(work,'sessions')}},
   {id:'sandbox-policy',config:{mode:'workspace-write'}},{id:'approval',config:{policy:'ask'}},
   {id:'session-title-llm',disabled:true})

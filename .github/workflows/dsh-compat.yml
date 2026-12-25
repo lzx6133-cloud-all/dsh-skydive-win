@@ -1,0 +1,41 @@
+name: dsh-compat
+
+# Host integration against the public DSH CLI: every row this plugin declares
+# must activate, and the optional host speech wiring must be either ready or
+# reported as degraded without taking the panel row down.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 3 * * *'
+  push:
+    branches: [main]
+
+jobs:
+  host:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install public @deepseek-ai/dsh CLI
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'dsh-public'
+          npm install --prefix $dir --no-audit --no-fund '@deepseek-ai/dsh@latest'
+          if ($LASTEXITCODE -ne 0) { throw 'npm install @deepseek-ai/dsh failed' }
+          $bin = Join-Path $dir 'node_modules\@deepseek-ai\dsh\lib\bin.js'
+          if (-not (Test-Path $bin)) { throw "DSH CLI entry not found: $bin" }
+          "SKYDIVE_DSH_CLI=$bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          node $bin --version
+          if ($LASTEXITCODE -ne 0) { throw 'DSH CLI did not start' }
+
+      - name: Host integration (speech ready / degraded)
+        shell: pwsh
+        run: |
+          $env:SKYDIVE_REQUIRE_HOST_TEST = '1'
+          node test/host-integration.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'host integration failed' }

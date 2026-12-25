@@ -502,7 +502,9 @@ function buildTool() {
 			direction: {type: 'string', description: 'scroll 方向：up / down / left / right', enum: ['up', 'down', 'left', 'right']},
 			amount: {type: 'number', description: 'scroll 格数，默认 3'},
 			timeoutMs: {type: 'number', description: '本次子命令超时（毫秒，默认 20000）'},
-			description: {type: 'string', description: '给用户看的一句话说明：为什么做这一步'}
+			// 不要叫 description：DSH 转模型工具参数时会把这个键当成 schema 顶层说明，
+			// 结果把参数对象当成字符串发送，官方账号 API 直接以 INVALID_REQUEST 拒绝整轮请求。
+			reason: {type: 'string', description: '给用户看的一句话说明：为什么做这一步'}
 		},
 		output: {
 			schema: {

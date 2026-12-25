@@ -20,7 +20,7 @@ jobs:
       - name: Syntax check
         shell: pwsh
         run: |
-          $files = 'index.js','client.js','config.mjs','desktop.mjs','observer.mjs'
+          $files = 'index.js','client.js','config.mjs','desktop.mjs','observer.mjs','speech-bundled.mjs','speech-bridge.mjs','voice-pack.mjs'
           foreach ($f in $files) {
             node --check $f
             if ($LASTEXITCODE -ne 0) { throw "syntax error in $f" }
@@ -38,7 +38,7 @@ jobs:
       - name: Protocol tests
         shell: pwsh
         run: |
-          node --test test/protocol.mjs
+          node --test test/protocol.mjs test/provider-bridge.mjs
           if ($LASTEXITCODE -ne 0) { throw "protocol tests failed" }
 
       - name: Rebuild panel and verify integrity manifest
@@ -64,7 +64,7 @@ jobs:
           $json = npm pack --dry-run --json | ConvertFrom-Json
           $files = $json[0].files.path
           $required = @(
-            'index.js','client.js','config.mjs','desktop.mjs','observer.mjs','asr.py','voice-requirements.txt','THIRD_PARTY.md','cordis.patch.yml',
+            'index.js','client.js','config.mjs','desktop.mjs','observer.mjs','speech-bundled.mjs','speech-bridge.mjs','asr.py','voice-requirements.txt','THIRD_PARTY.md','cordis.patch.yml',
             'integrity.json','HarnessPanel.exe','panel.xaml','whale-pointer.ico','whale-256.png',
             'README.md','LICENSE','docs/panel.png','docs/panel-busy.png',
             'docs/welcome.png','docs/panel-auth.png'

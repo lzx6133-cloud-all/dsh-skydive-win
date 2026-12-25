@@ -8,12 +8,33 @@
 
 <img src="docs/panel.png" width="440" alt="浮窗回复状态"> <img src="docs/panel-busy.png" width="300" alt="浮窗执行中，右下角为停止按钮">
 
-发送时跟随打开浮窗的主窗口所选模型和推理强度。模型切换时尝试恢复原浮窗会话。
+发送时跟随打开浮窗的主窗口所选模型和推理强度。主程序里能用的模型，只要宿主提供标准语言模型服务，浮窗即可通过主程序模型桥调用，不要求它属于 `llm-pi-ai`。模型切换时尝试恢复原浮窗会话。
 
 - 平台：**Windows 10/11（x64）**。面板是 WPF（.NET Framework 4.8 自带），不需要额外运行时。
 - 宿主：DeepSeek Harness **≥ 0.3.0-rc.4**（desktop profile）。
 
 当前开发版本、已发布版本与待办见 [docs/STATUS.md](docs/STATUS.md)，逐版改动见 [docs/CHANGELOG.md](docs/CHANGELOG.md)。
+
+## 3.1.11 模型报错说清楚：把第三方鉴权失败带回浮窗
+- 浮窗收到模型服务的失败回合时，现在会解析主程序 provider 返回的原因并显示，不再一律显示“操作失败，请检查模型连接或授权”。例如 WorkBuddy 返回 HTTP 401 / 凭据被拒绝时，会明确提示在 WorkBuddy 桌面端重新登录，再回到浮窗重新选择该账号；余额不足、限流与其他错误也会保留对应的 HTTP 状态和说明。
+- 提示只保留可处理的要点，对疑似 API Key、Bearer token 等字段脱敏并限制长度；不会把上游返回的凭据文件路径或整段 JSON 原样塞进浮窗。
+- 这条改进来自一次真实失败复核：3.1.10 的通用桥确实把请求送到了 WorkBuddy，上游因登录凭据过期返回 401；同一现场切换到当时可用的 `deepseek-flash` 后，独立 SDK 会话成功返回了两轮回复。通用桥解决“请求路由”，不等于每个第三方账号都已登录或额度充足。此前只验证了模拟 provider 的路由，不能当作真实第三方端到端可用性的证明。
+
+## 3.1.10 通用主程序模型桥：跟随主程序里可用的任意模型
+
+- 移除「只支持在主程序配置为 `llm-pi-ai` 自定义 provider」的限制。DeepSeek 官方 API、DeepSeek 账号模型、`llm-pi-ai` 自定义模型、第三方或企业自建模型，只要主程序自己的模型服务能列出并调用，就无需等待插件增加专门适配。
+- **模型请求由主程序执行**：SDK 子进程统一使用内部别名 `skydive-host`，只声明模型目录、推理能力并收发流式消息。主程序拦截该别名的请求，按发送前浮窗所见模型还原真实 provider、模型与推理强度，再调用标准宿主 `llm` 服务。不存在第三方服务商白名单，不向子进程复制或写入凭据，也不需要第三方包恰好被 `sdk` profile 启用。
+- 模型不可用、未登录、额度或鉴权失败时保留主程序返回的错误。SDK 子进程仍独立运行，只负责会话和桌面工具调用；电脑操作的会话工具权限与主程序对话隔离。
+- 修复桌面工具参数名 `description` 与模型工具 schema 的保留字段冲突：DSH 把它当成对象形式的顶层说明，DeepSeek 账号 API 以 `INVALID_REQUEST` 拒绝整轮请求，浮窗只显示“操作失败，请检查模型连接或授权”。该参数改名为 `reason`，其余动作与参数不变。
+- 模型目录、推理能力、流式回复、错误及取消信号都经桥传递。另用真实 DSH 宿主（安装的 Electron 运行时启动）与真实 SDK 子进程挂载一个仅存在于主程序的模拟第三方 provider，验证命令送达、桌面工具注入、主程序侧原 provider/模型还原及回复返回。该探针是临时本地验证，不随包发布；本次没有冒用第三方真实凭据，也没有请求公网模型。
+- `test/provider-bridge.mjs` 纳入 CI 与回归闸门，覆盖元数据与推理能力、请求路由还原、脱敏、结构化错误、取消与提前结束、宿主服务缺失，以及子进程初始化必须使用桥接别名。
+
+## 3.1.9 宿主语音改为软依赖：探测失败只降级语音
+
+- 插件卡片不再依赖 DSH 的私有语音模块：`cordis.patch.yml` 只声明 `skydive-panel` 一行。云端用的 `SpeechToText` 服务与 `deepseek-asr` provider 改由 `speech-bridge.mjs` 在运行时探测，再用 `ctx.plugin()` 挂成本插件 fiber 下的子插件（配置仍是官方要求的 `defaultProvider: auto`、`autoOrder: [deepseek-asr]`）。
+- 任意一步失败（安装目录里找不到模块、宿主 Config 变化导致校验不过、provider 未激活、依赖一直 pending）都会被 `speech-bridge.mjs` 接住：主程序只在健康日志写 `speech-degraded <原因>`，并向浮窗回报 `degraded`；面板状态栏提示「云端语音不可用 · 已降级为本地识别」，识别自动回落到本地 voice-pack，浮窗和插件卡片照常可用。
+- 想强制不用宿主云端语音（例如只想离线识别）：设 `SKYDIVE_SPEECH=off`，会走同一条降级路径并写明原因。
+- 新增 `test/host-integration.mjs`：在临时 `DSH_HOME` 里用最小 profile 无头启动真实 DSH，断言 `sidebar-ready`；默认断言 `speech-ready`，`SKYDIVE_SPEECH=off` 断言 `speech-degraded`，两种模式都要求本插件声明的行没有任何 failed/pending。CI 的 `dsh-compat` 工作流用公开的 `@deepseek-ai/dsh@latest` 跑这套集成测试；本机有 DSH 时也可直接 `node test/host-integration.mjs`。
 
 ## 3.1.8 修复插件列表仍显示「异常」
 
@@ -234,7 +255,7 @@ powershell -File build.ps1      # 用系统自带 csc.exe 编译 panel.cs → Ha
 
 ## 已知限制
 
-- 只支持 **Windows**，只支持主程序里配成 `llm-pi-ai` 自定义 provider 的模型（`apiKeyEnv` 形式的凭据）；
+- 只支持 **Windows 10/11 x64**、DSH **≥ 0.3.0-rc.4** 的桌面 profile。模型范围跟随打开浮窗的主程序：包括 DeepSeek 官方 API、已登录且在当前账号目录中的 DeepSeek 账号模型、`llm-pi-ai` 自定义 provider，以及通过宿主标准 `llm` 服务提供的其他模型；使用某模型的前提是主程序本身能调用它。所有模型请求均由主程序当前的标准 `llm` 服务执行；
 - 子会话固定使用 `desktop` profile 的沙箱与审批配置，不改主程序设置；
 - 面板与插件之间靠 stdin/stdout 的 JSON 行通信，面板崩溃只影响浮窗，不影响主程序会话；
 - 暂不支持多窗口协作和拖拽文件进浮窗。语音采用本地分轮听写，部分机器的识别置信度偏低，可能经常需要手动发送。

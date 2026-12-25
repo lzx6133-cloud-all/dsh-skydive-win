@@ -44,12 +44,12 @@ function voiceRoot() {
 const steps = []
 const add = spec => (steps.push(spec), spec)
 
-// 1) 单元测试：protocol / modes / instant
+// 1) 单元测试：protocol / modes / instant / 通用模型桥
 add({
-  label: 'node --test test/protocol.mjs test/modes.mjs test/instant.mjs test/apps.mjs',
+  label: 'node --test test/protocol.mjs test/modes.mjs test/instant.mjs test/apps.mjs test/provider-bridge.mjs',
   cmd: process.execPath,
-  args: ['--test', 'test/protocol.mjs', 'test/modes.mjs', 'test/instant.mjs', 'test/apps.mjs'],
-  files: ['test/protocol.mjs', 'test/modes.mjs', 'test/instant.mjs', 'test/apps.mjs'],
+  args: ['--test', 'test/protocol.mjs', 'test/modes.mjs', 'test/instant.mjs', 'test/apps.mjs', 'test/provider-bridge.mjs'],
+  files: ['test/protocol.mjs', 'test/modes.mjs', 'test/instant.mjs', 'test/apps.mjs', 'test/provider-bridge.mjs'],
   timeout: 300000,
 })
 
@@ -119,6 +119,19 @@ add({
 add({
   label: '无 cua 残留（补丁 + desktop 工具注册）',
   run: () => probeNoCua(),
+})
+
+// 7) 宿主集成：隔离 DSH_HOME 里起真实宿主，要求本插件声明的行全部激活，
+//    宿主语音服务正常时 speech-ready、显式关闭时 speech-degraded。
+const hostExe = process.env.SKYDIVE_DSH_EXE || (process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness', 'DeepSeek Harness.exe') : '')
+const hostRuntime = existsSync(process.env.SKYDIVE_DSH_CLI || '') || existsSync(hostExe)
+add({
+  label: 'node test/host-integration.mjs（宿主语音软依赖：正常/降级）',
+  cmd: process.execPath,
+  args: ['test/host-integration.mjs'],
+  files: ['test/host-integration.mjs'],
+  timeout: 300000,
+  skip: hostRuntime ? null : '本机没有 DSH CLI/桌面运行时（CI 由 dsh-compat 工作流装公开 CLI 后强制执行）',
 })
 
 // 真注册一遍 desktop 工具：给一个只认 tools.register 的假 ctx，看它登记了什么名字。
