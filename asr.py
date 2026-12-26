@@ -1,4 +1,4 @@
-"""Local-only voice worker for the WPF panel. No recordings are saved.
+"""Voice worker for the WPF panel. No recordings are saved.
 
 Backends, in order of preference:
   sensevoice  sherpa-onnx + SenseVoice int8 (accurate, non-autoregressive, ~0.3 s/utterance)
@@ -13,6 +13,7 @@ decoding / result / final / empty / error, one JSON object per line.
 """
 import ctypes
 import json
+from itertools import count
 import os
 import re
 import sys
@@ -348,12 +349,27 @@ def resample_audio(data, rate):
     return lowpass(out, 0.45 * rate / RATE)
 
 
+class SpeechSegment:
+    """One recording, one identity across partial/local/cloud results."""
+    ids = count(1)
+
+    def __init__(self):
+        self.id = next(self.ids)
+        self.version = 0
+
+    def send(self, kind, **fields):
+        # Preview is joined before endpointing, then ownership moves to the relay.
+        self.version += 1
+        emit(kind, segment=self.id, revision=self.version, **fields)
+
+
 class Preview:
     """Keep one preview in flight and coalesce input on slow machines."""
 
     def __init__(self, decode):
         from concurrent.futures import ThreadPoolExecutor
         self.decode = decode
+        self.segment = SpeechSegment()
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.future = None
         self.shown = ''
@@ -368,26 +384,16 @@ class Preview:
 
     def run(self, audio):
         try:
-            text, _ = self.decode(audio, True)
+            text, score = self.decode(audio, True)
         except Exception:
             return
         text = text or ''
         if self.closed or not text:
             return
-        if self.shown and not text.startswith(self.shown):
-            # Only accept a rewrite when it keeps most of what is already on screen.
-            keep = 0
-            for a, b in zip(self.shown, text):
-                if a != b:
-                    break
-                keep += 1
-            if keep < max(1, len(self.shown) - 2):
-                return
-        if len(text) < len(self.shown):
-            return
+        # Rewrites (including shorter ones) must invalidate a tentative step.
         stable = text == self.shown
         self.shown = text
-        emit('partial', text=text, stable=stable)
+        self.segment.send('partial', text=text, stable=stable, score=score)
 
     def close(self):
         self.closed = True
@@ -507,21 +513,129 @@ def load_backend():
         raise RuntimeError('; '.join(notes))
 
 
+_output = threading.Lock()
+
+
 def emit(kind, **values):
-    print(json.dumps(dict(kind=kind, **values), ensure_ascii=True), flush=True)
+    with _output:
+        print(json.dumps(dict(kind=kind, **values), ensure_ascii=True), flush=True)
 
 
 CLOUD_ASR = '--emit-audio' in sys.argv
 
 
 class NullBackend:
-    """云端识别模式：本地不出字，只负责切句并把整句 WAV 交给宿主。"""
+    """Cloud-only capture when a local model cannot be loaded."""
 
     kind = 'cloud'
     device = 'cloud'
 
-    def decode(self, audio):
+    def decode(self, audio, preview=False):
         return '', 0.0
+
+
+class CloudStream:
+    """Keep capture independent of slow providers. Only one outstanding request.
+    A flush retires the current generation before acknowledging the boundary."""
+    def __init__(self, timeout=8):
+        self.timeout = timeout
+        self.pending = Queue(maxsize=6)
+        self.lock = threading.Lock()
+        self.generation = 0
+        self.ticket = None
+        self.answer = threading.Event()
+        self.local = False
+        self.model = None
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def submit(self, audio, segment=None, local_result=None):
+        import time
+        segment = segment or SpeechSegment()
+        if local_result and local_result[0]:
+            # Interrupts and previews must bypass a previous slow network request.
+            segment.send('local', text=local_result[0], score=local_result[1])
+        with self.lock:
+            if self.pending.full():
+                segment.send('skipped', reason='full')
+                return
+            self.pending.put_nowait((self.generation, time.monotonic(), audio.copy(), segment, local_result))
+
+    def reset(self):
+        with self.lock:
+            self.generation += 1
+            self.ticket = None
+            self.answer.set()
+            while True:
+                try:
+                    self.pending.get_nowait()
+                except Empty:
+                    break
+
+    def reply(self, key, encoded):
+        import base64
+        with self.lock:
+            if key != self.ticket or self.answer.is_set():
+                return
+            self.private_only = encoded == '-'
+            try:
+                self.text = base64.b64decode(encoded, validate=True).decode('utf8').strip()
+            except ValueError:
+                self.text = ''
+            self.answer.set()
+
+    def run(self):
+        import time
+        import uuid
+        while True:
+            audio = cached = None  # release the last segment while the queue is idle
+            generation, at, audio, segment, cached = self.pending.get()
+            with self.lock:
+                if generation != self.generation:
+                    continue
+                if time.monotonic() - at > 15:
+                    segment.send('skipped', reason='expired')
+                    continue
+                if not self.local:
+                    self.text = ''
+                    self.private_only = False
+                    self.ticket = uuid.uuid4().hex
+                    self.answer.clear()
+                    segment.send('audio', key=self.ticket, wav=wav_bytes(audio))
+            if not self.local:
+                self.answer.wait(min(2.5, self.timeout) if cached and cached[0] else self.timeout)
+                with self.lock:
+                    if generation != self.generation:
+                        continue
+                    self.ticket = None
+                    if self.text:
+                        segment.send('final', text=self.text, score=1.0, source='cloud')
+                        continue
+                    if not self.private_only:
+                        self.local = True
+                        emit('fallback')
+            try:
+                if cached is not None:
+                    text, score = cached
+                else:
+                    if self.model is None:
+                        self.model, _ = load_backend()
+                        emit('ready', device=self.model.device, backend=self.model.kind)
+                    text, score = self.model.decode(audio)
+                with self.lock:
+                    if generation != self.generation:
+                        continue
+                    if time.monotonic() - at > 20:
+                        segment.send('skipped', reason='expired')
+                    elif text:
+                        segment.send('final', text=text, score=score, source='local')
+                    else:
+                        segment.send('empty_segment')
+            except Exception:
+                with self.lock:
+                    if generation == self.generation:
+                        segment.send('local_failed')
+            finally:
+                del audio
 
 
 def wav_bytes(audio):
@@ -582,7 +696,7 @@ class Reader:
             return None
 
 
-def stream_mode(backend, stop, flush, tickets=None):
+def stream_mode(backend, stop, flush, tickets=None, relay=None):
     import sounddevice as sd
     vad, kind = make_vad(backend)
     part = Preview(backend.decode)
@@ -596,6 +710,8 @@ def stream_mode(backend, stop, flush, tickets=None):
             if reader.overflow:
                 reader.overflow = False
                 flush.set()
+                if relay is not None:
+                    relay.reset()
                 emit('gap')
             if flush.is_set():
                 flush.clear()
@@ -606,6 +722,8 @@ def stream_mode(backend, stop, flush, tickets=None):
                             ticket = tickets.get_nowait()
                         except Empty:
                             break
+                if relay is not None:
+                    relay.reset()
                 vad.reset()
                 part.close()
                 while True:
@@ -635,18 +753,27 @@ def stream_mode(backend, stop, flush, tickets=None):
                 continue
             last = clock
             part.close()
+            segment = part.segment
             part = Preview(backend.decode)
             if audio.size < RATE // 5:
-                emit('empty_segment')
+                segment.send('empty_segment')
                 continue
-            if CLOUD_ASR:
-                emit('audio', wav=wav_bytes(audio), ms=int(audio.size / 16))
+            if relay is not None:
+                cached = None
+                if backend.kind != 'cloud':
+                    try:
+                        cached = backend.decode(audio)
+                    except Exception:
+                        pass  # A failed local model must not take down cloud recognition.
+                if not cached or not cached[0]:
+                    segment.send('pending')
+                relay.submit(audio, segment, cached)
                 continue
             text, score = backend.decode(audio)
             if not text:
-                emit('empty_segment')
+                segment.send('empty_segment')
                 continue
-            emit('final', text=text, score=score, ms=int(audio.size / 16))
+            segment.send('final', text=text, score=score, source='local', ms=int(audio.size / 16))
     emit('state', listening=False)
 
 
@@ -682,11 +809,14 @@ def worker():
     stop = threading.Event()
     flush = threading.Event()
     tickets = Queue()
+    relay = CloudStream() if CLOUD_ASR else None
 
     def reader():
         for line in sys.stdin:
             line = line.strip().lstrip('\ufeff')
-            if line == 'finish':
+            if relay and line.startswith('reply:') and line.count(':') == 2:
+                relay.reply(*line.split(':', 2)[1:])
+            elif line == 'finish':
                 stop.set()
             elif line == 'flush' or line.startswith('flush:'):
                 if ':' in line:
@@ -698,15 +828,23 @@ def worker():
 
     if CLOUD_ASR:
         backend, notes = NullBackend(), []
+        if (bundle / 'sensevoice' / 'model.int8.onnx').is_file():
+            try:
+                candidate = SenseBackend()
+                candidate.warm()
+                backend = candidate
+            except Exception:
+                notes.append('local preview unavailable')
     else:
         backend, notes = load_backend()
     threading.Thread(target=reader, daemon=True).start()
-    emit('ready', device=backend.device, backend=backend.kind, notes=' | '.join(notes))
+    emit('ready', device=backend.device, backend=backend.kind,
+         dual=CLOUD_ASR and backend.kind != 'cloud', notes=' | '.join(notes))
     while True:
         mode = commands.get()
         try:
             if mode == 'stream':
-                stream_mode(backend, stop, flush, tickets)
+                stream_mode(backend, stop, flush, tickets, relay)
             else:
                 with sd.InputStream(channels=1, samplerate=RATE, dtype='float32', latency='high') as stream:
                     audio, limit = capture(stream, mode == 'auto', stop)
@@ -720,6 +858,8 @@ def worker():
         except Exception:
             emit('error')
         finally:
+            if relay:
+                relay.reset()
             stop.clear()
             flush.clear()
 

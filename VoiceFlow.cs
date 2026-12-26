@@ -6,15 +6,99 @@ using System.Windows.Controls;
 
 partial class PanelApp {
  readonly Queue<string> voiceQueue=new Queue<string>();
+ sealed class VoiceStamp {
+  internal string id;
+  internal int version;
+  internal bool continuation;
+ }
+ readonly Dictionary<string,VoiceStamp> queuedStamps=new Dictionary<string,VoiceStamp>();
+ VoiceStamp CurrentStamp(){
+  return new VoiceStamp{id=segmentId>0?voiceStream+"-"+segmentId:"",version=turn.version};
+ }
+ void ClearQueued(){voiceQueue.Clear();queuedStamps.Clear();}
+ string DequeueVoice(){
+  string text=voiceQueue.Dequeue();queuedStamps.Remove(text);return text;
+ }
  MenuItem wakeOnly,earlyMode;
- string replaceKey="",earlySent="",candidate="";
+ string replaceKey="";
+ sealed class SpeechTurn {
+  internal string sent="",candidate="",caption="",stop="";
+  internal int version;
+  internal bool blocked;
+ }
+ readonly SortedDictionary<long,SpeechTurn> speechTurns=new SortedDictionary<long,SpeechTurn>();
+ SpeechTurn turn=new SpeechTurn();
+ long latestSegment,segmentId;
+ string voiceStream="";
+ string earlySent {get{return turn.sent;}set{turn.sent=value;}}
+ string candidate {get{return turn.candidate;}set{turn.candidate=value;}}
+ void RetireSpeech(){
+  speechTurns.Clear();turn=new SpeechTurn();segmentId=0;
+ }
+ void BeginSpeech(){
+  RetireSpeech();latestSegment=0;voiceStream=Guid.NewGuid().ToString("N");
+ }
+ static bool ValidScore(float score){return score>=LiveRoute.Auto&&score<=1;}
+ static readonly Regex urgent=new Regex(@"^(停|停下|停止|停停停|停一下|暂停|别动|接管|打断|取消任务|不要继续|别继续|关闭实时语音)$");
+ // Only the oldest unfinalized segment may start normal actions. Interrupts
+ // are independent of the provider queue and retire every older revision.
+ void SpeechUpdate(object message,string kind,long id){
+  int version;
+  if(!live||boundary!=""||id<=0||!Int32.TryParse(S(message,"revision"),out version)||version<1)return;
+  SpeechTurn item;
+  if(!speechTurns.TryGetValue(id,out item)){
+   if(id<=latestSegment)return;
+   latestSegment=id;
+   speechTurns.Add(id,item=new SpeechTurn());
+  }
+  if(version<=item.version)return;
+  item.version=version;
+  bool first=false;
+  foreach(long n in speechTurns.Keys){first=n==id;break;}
+  bool end=kind=="final"||kind=="empty_segment"||kind=="skipped"||kind=="local_failed";
+  if(end)speechTurns.Remove(id);
+  string text=S(message,"text").Trim();
+  float score=0;
+  try{score=Convert.ToSingle(Get(message,"score"));}catch(Exception){}
+  if(kind=="audio")return;
+  if(kind=="local"||kind=="partial"){
+   string command=Spoken(wakeWord.Replace(text,""));
+   bool stop=urgent.IsMatch(command);
+   if(stop&&(kind=="local"||item.stop==command)&&
+      (command!="关闭实时语音"||!RequireWake||Awake||wakeWord.IsMatch(text))){
+    if(command=="关闭实时语音"){StopLive();return;}
+    ClearFlow();
+    if(command=="暂停"&&busy&&token==""&&runId!="")PauseTask("voice");
+    else if(paused||token!="")TakeOver();
+    else LiveStop();
+    return;
+   }
+   item.stop=stop?command:"";
+   if(RequireWake&&!Awake&&!wakeWord.IsMatch(text)){item.candidate="";return;}
+   if(first&&RequireWake&&Awake)wakeStarted=true;
+   item.caption=text;
+   if(first&&!item.blocked&&ValidScore(score)){
+    turn=item;segmentId=id;
+    PreviewVoice(text,kind=="local");
+   }else item.candidate="";
+   if(token=="")Partial(text);else if(!secure)ReplyHint("正在听 · "+text);
+   return;
+  }
+  if(!end)return;
+  if(kind=="skipped")State("语音积压 · 已跳过一句，请重说");
+  if(kind=="local_failed")State("本地重试失败 · 请检查语音包");
+  if(!first)return;
+  turn=item;segmentId=id;
+  if(kind=="final"&&!item.blocked)LiveFinal(text,score);
+  else {ResetWake();Partial("");}
+  turn=new SpeechTurn();segmentId=0;
+  SpeechTurn next;
+  if(live&&token==""&&speechTurns.TryGetValue(latestSegment,out next))Partial(next.caption);
+ }
+
  static readonly Regex wakeWord=new Regex(@"^\s*大\s*肥\s*[鱼魚于雨余][\s，,。！!？?、：:．.]*");
- static readonly Regex opening=new Regex(@"^(?:请|帮我|请帮我)?打开(?:微信|浏览器|计算器|记事本|文件资源管理器|画图|设置|日历|时钟|酷狗音乐|网易云音乐|QQ|Chrome|Edge)(?=$|然后|接着|再|并且)",RegexOptions.IgnoreCase);
- static readonly Regex intentWord=new Regex(@"^(?:请|帮我|给我|麻烦|你能|你可以|我要|我想|打开|启动|切换|回桌面|回到|返回|进入|显示|隐藏|退出|关闭|点击|单击|双击|按下|按住|滚动|滑动|上滑|下滑|翻页|放大|缩小|最小化|最大化|移动|拖动|选中|选择|找到|查找|搜索|搜一下|查询|查看|读取|识别|复制|粘贴|输入|填写|新建|创建|整理|保存|修改|删除|清空|发送|播放|停止|继续|截屏|截图|看一下|看看|把|将|用.+(?:打开|搜索)|在.+(?:打开|搜索|找到|输入)|然后|再|接着|并且|顺便|同时|补充|改成|改为|不对|不是|排队|下一步|下一项|取消排队|open\b|click\b|search\b|start\b|show\b|type\b|next\b)",RegexOptions.IgnoreCase);
- // 自由语音不要求「动词开头」：只要句子里带了明确的动作词就当指令，
- // 所以「在这个浏览器里面新开一个对话窗口」也能进来；纯粹闲聊仍然挡在外面。
- static readonly Regex actionAnywhere=new Regex(@"(新开|开一个|开个|打开|关闭|关掉|关一下|启动|切换|切回|切到|退出|最小化|最大化|放大|缩小|刷新|重新加载|登录|下单|购买|付款|支付|发送|回复|删除|删掉|清空|保存|另存为|复制|粘贴|剪切|输入|填写|搜索|搜一下|查一下|查一查|查询|查看|看一下|看看|播放|暂停|停止|继续|截屏|截图|点击|点一下|点开|双击|右键|拖动|滚动|滑动|上滑|下滑|翻页|选中|选择|找到|查找|整理|排序|新建|创建|修改|改成|改为|重命名|下载|上传|安装|卸载|重启|返回|进入|显示|隐藏|收起|展开|定位到|定位|朗读|念一下|读一下|总结|翻译|解释|压缩|解压|备份|同步|调整|开启|禁用|启用)");
- static bool HasIntent(string text){return intentWord.IsMatch(text)||actionAnywhere.IsMatch(text);}
+  // 只用于防止语音纠错把动词塞进待查联系人名；最终指令不再经过任何本地关键词白名单。
+  static readonly Regex correctionVerb=new Regex(@"^(?:打开|启动|关闭|退出|执行|运行|点击|输入|发送|搜索|查找|删除|付款|支付|转账|下单|购买|安装|卸载)");
  string flowFile=Path.Combine(asrHome,"voice-options.txt");
  void LoadFlowOptions(){
   try{
@@ -35,11 +119,11 @@ partial class PanelApp {
    catch(UnauthorizedAccessException){State("设置仅本次有效 · 无法写入");}
  }
  void SetupFlow(ContextMenu menu){
-  earlyMode=new MenuItem{Header="稳定后提前打开常用应用",IsCheckable=true,IsChecked=true,ToolTip="仅实时语音，连续两次识别出同一打开指令时提前发送"};
+  earlyMode=new MenuItem{Header="边说边执行 · 稳定后提前操作",IsCheckable=true,IsChecked=true,ToolTip="只提前打开常用应用、定位搜索框或查找联系人。其他操作等待整句确认"};
   wakeOnly=new MenuItem{Header="嘈杂环境 · 先说「大肥鱼」",IsCheckable=true,ToolTip="可以连说，也可先说大肥鱼，5 秒内接着说指令或回答。停止口令除外"};
   menu.Items.Add(earlyMode);menu.Items.Add(wakeOnly);
   LoadFlowOptions();
-  earlyMode.Click+=(o,e)=>{candidate="";SaveFlowOptions();};
+  earlyMode.Click+=(o,e)=>{foreach(var item in speechTurns.Values)item.candidate="";candidate="";SaveFlowOptions();};
   wakeOnly.Click+=(o,e)=>{ResetWake();ResetUtterance();State(wakeOnly.IsChecked?"唤醒词已开启 · 先说大肥鱼":"自由语音");SaveFlowOptions();};
  }
  DateTime wakeUntil;
@@ -49,16 +133,41 @@ partial class PanelApp {
  void WakeHint(string message){
   if(token=="")State(message);else if(!secure)ReplyHint(message);
  }
- void ClearFlow(){ResetWake();voiceQueue.Clear();earlySent="";candidate="";}
+ void ClearFlow(){ResetWake();ClearQueued();earlySent="";candidate="";}
+ void FailedSteps(){
+  foreach(var item in speechTurns.Values)if(item.sent!="")item.blocked=true;
+  ClearFlow();
+ }
  bool RequireWake {get{return wakeOnly!=null&&wakeOnly.IsChecked;}}
- void PreviewVoice(string text){
-  if(!live||!liveWanted||!earlyMode.IsChecked||earlySent!=""||busy||paused||token!=""||key!=""||sid==""||Guiding||speaker!=null||voiceQueue.Count>0||input.Text.Trim()!="")return;
+ // Only exact, bounded navigation steps can leave the panel before finalization.
+ static readonly Regex appStep=new Regex(@"^(?:请帮我|请|帮我)?(?:打开|切换到)(?:微信|浏览器|计算器|记事本|文件资源管理器|画图|设置|日历|时钟|酷狗音乐|网易云音乐|qq|chrome|edge)(?=$|然后|接着|再|并且|找到|查找|定位|看看|查看|搜索|点击|输入|发送|删除|付款)");
+ static readonly Regex searchStep=new Regex(@"^(?:找到|定位|查找)(?:搜索框|搜索栏|地址栏|输入框)(?=$|然后|接着|再|并且|看看|查看|输入|点击)");
+ static readonly Regex contactStep=new Regex(@"^(?:找到|查找)(?:联系人)?[\u4e00-\u9fff]{2,4}?(?=然后|接着|再|并且|看看|查看|读取)");
+ static readonly Regex unsafeEarly=new Regex(@"不对|不要|别|取消|改成|改为|不是|算了|停止|撤销|发给|发送|回复|付款|支付|转账|购买|下单|删除|清空|卸载|安装|上传|提交|覆盖|保存|关闭|退出|执行|点击|输入|粘贴|密码|授权|确认|登录");
+ static string SkipLink(string text){return Regex.Replace(text,@"^(然后|接着|再|并且)[\s，,。]*","");}
+ static string DropPrefix(string text,string prefix){
+  int n=0,i=0;
+  while(i<text.Length&&n<prefix.Length){n+=Spoken(text.Substring(i,1)).Length;i++;}
+  return text.Substring(i).TrimStart(' ','，',',','。','、','；',';','！','!','？','?','：',':');
+ }
+ void PreviewVoice(string text,bool endpoint=false){
+  if(!live||!liveWanted||!earlyMode.IsChecked||busy||paused||token!=""||key!=""||sid==""||Guiding||speaker!=null||voiceQueue.Count>0||input.Text.Trim()!="")return;
   if(RequireWake&&!Awake&&!wakeWord.IsMatch(text)){candidate="";return;}
-  var prefix=opening.Match(Spoken(wakeWord.Replace(text,"")));
-  if(!prefix.Success){candidate="";return;}
-  if(candidate!=prefix.Value){candidate=prefix.Value;return;}
-  if(LiveRoute.IsDuplicate(candidate,liveLast,DateTime.UtcNow.Ticks/TimeSpan.TicksPerMillisecond-liveAt,6000))return;
-  earlySent=candidate;LiveRequest("send",candidate);
+  string heard=Spoken(wakeWord.Replace(text,""));
+  if(!heard.StartsWith(earlySent,StringComparison.Ordinal)||unsafeEarly.IsMatch(heard)){candidate="";return;}
+  string tail=heard.Substring(earlySent.Length);
+  string rest=earlySent==""?tail:SkipLink(tail);
+  Match part=appStep.Match(rest);
+  bool app=part.Success;
+  if(!app)part=searchStep.Match(rest);
+  if(!part.Success&&earlySent!="")part=contactStep.Match(rest);
+  if(!part.Success){candidate="";return;}
+  string prefix=heard.Substring(0,heard.Length-rest.Length+part.Length);
+  if(candidate!=prefix&&!(endpoint&&app&&prefix==heard)){candidate=prefix;return;}
+  if(LiveRoute.IsDuplicate(part.Value,liveLast,DateTime.UtcNow.Ticks/TimeSpan.TicksPerMillisecond-liveAt,6000))return;
+  candidate="";
+  LiveRequest("send",part.Value,true);
+  if(key!="")earlySent=prefix;
  }
  void VoiceDraft(string text,string label){
   writingVoice=true;
@@ -66,34 +175,57 @@ partial class PanelApp {
   finally{writingVoice=false;}
   State(label);
  }
- void EnqueueVoice(string text){
+ void EnqueueVoice(string text,bool continuation=false,VoiceStamp stamp=null){
   if(voiceQueue.Count>=5){VoiceDraft(text,"队列已满 · 请核对草稿");return;}
-  if(!voiceQueue.Contains(text))voiceQueue.Enqueue(text);
+  if(!voiceQueue.Contains(text)){
+   voiceQueue.Enqueue(text);stamp=stamp??CurrentStamp();stamp.continuation=continuation;queuedStamps[text]=stamp;
+  }
   Layout();
  }
  void NextVoice(){
   if(voiceQueue.Count==0||!liveWanted||!live||busy||paused||key!=""||token!=""||Guiding||sid==""||phase!="done")return;
-  LiveRequest("send",voiceQueue.Dequeue());
+  VoiceStamp queued;queuedStamps.TryGetValue(voiceQueue.Peek(),out queued);
+  LiveRequest("send",DequeueVoice(),false,queued);
+ }
+ // A pending lookup can be corrected without aborting the app launch in front of it.
+ static readonly Regex revisedName=new Regex(@"^(?:不对|改成|改为)(?:是|换成|改为|改成)?([\u4e00-\u9fff]{2,4})$");
+ static readonly Regex lookupTail=new Regex(@"^((?:找到|查找)(?:联系人)?)[\u4e00-\u9fff]{2,4}?(?=$|，|,|。|然后|再|接着|看看|查看|读取)");
+ bool ReviseQueued(string spoken){
+  var name=revisedName.Match(spoken);
+   if(!name.Success||unsafeEarly.IsMatch(name.Groups[1].Value)||correctionVerb.IsMatch(name.Groups[1].Value))return false;
+  var list=voiceQueue.ToArray();
+  for(int n=list.Length-1;n>=0;n--){
+   VoiceStamp stamp;
+   var match=lookupTail.Match(list[n]);
+   if(!match.Success||!queuedStamps.TryGetValue(list[n],out stamp)||!stamp.continuation)continue;
+   string updated=match.Groups[1].Value+name.Groups[1].Value+list[n].Substring(match.Length);
+   queuedStamps.Remove(list[n]);
+   var correction=CurrentStamp();correction.continuation=true;
+   queuedStamps[updated]=correction;
+   list[n]=updated;voiceQueue.Clear();
+   foreach(string t in list)if(!voiceQueue.Contains(t))voiceQueue.Enqueue(t);
+   Layout();State("已更正待执行的查找");return true;
+  }
+  return false;
  }
  void RouteVoice(string text,float score){
   string started=earlySent;candidate=earlySent="";
-  // SenseVoice can join nearby speech with punctuation even when VAD never went silent.
-  var parts=Regex.Split(text,@"[，,。！？!?]+\s*",RegexOptions.None);
-  if(parts.Length>1&&opening.IsMatch(Spoken(parts[0]))&&opening.Match(Spoken(parts[0])).Length==Spoken(parts[0]).Length){
-   string extra=parts[1].Trim();
-   if(LiveRoute.IsStop(extra))text=extra;
-   else if(extra!=""&&!intentWord.IsMatch(extra)&&!Regex.IsMatch(extra,"^(并|帮|先|去|不要|别|但|等|只|让|看|找|搜|点|发|登录|进入|定位)"))text=parts[0];
-  }
   string spoken=Spoken(text);
   bool correction=Regex.IsMatch(spoken,"^(不对|改成|改为|不是)");
   if(started!=""&&!correction&&!LiveRoute.IsStop(text)){
    if(spoken==started)return;
    if(!spoken.StartsWith(started,StringComparison.Ordinal)){VoiceDraft(text,"识别有变化 · 请核对");return;}
-   string tail=spoken.Substring(started.Length);
-   if(!Regex.IsMatch(tail,"^(然后|再|接着|并且|不对|改成|改为|不是)")){State("已忽略未确认的尾音");return;}
-   text=Regex.Replace(text,@"^.*?(?=然后|再|接着|并且|不对|改成|改为|不是)","");
-   spoken=tail;correction=Regex.IsMatch(tail,"^(不对|改成|改为|不是)");
+   text=SkipLink(DropPrefix(text,started)).Trim();
+   spoken=Spoken(text);
+   if(Regex.IsMatch(spoken,"^(支付|转账|下单|购买|付款|发给|回复|密码|授权)")){VoiceDraft(started+text,"识别有变化 · 请核对");return;}
+    if(spoken==""){
+     State("已忽略未确认的尾音");
+     return;
+    }
+    correction=Regex.IsMatch(spoken,"^(不对|改成|改为|不是)");
   }
+  // 不再在本地裁掉“打开某应用”后的附加话语：整句交给模型前台判断它是
+  // 纯聊天、追加动作还是闲聊/动作混合，避免把语音识别结果悄悄吞掉。
   long now=DateTime.UtcNow.Ticks/TimeSpan.TicksPerMillisecond;
   bool duplicate=LiveRoute.IsDuplicate(text,liveLast,now-liveAt,6000);
   string decision=LiveRoute.Decide(sid!="",busy,token!="",speaker!=null,text,score,duplicate);
@@ -104,21 +236,18 @@ partial class PanelApp {
    return;
   }
   if(decision=="stop"){ClearFlow();liveLast="";LiveStop();return;}
-  if(spoken=="取消排队"){voiceQueue.Clear();Layout();return;}
-  // 实时语音只执行带操作意图的话（README 2.7.1）：自由语音不再强求「动词开头」，
-  // 句中出现动作词也算；但「今天天气很好」这类闲聊不能当指令发出去。
-  // 识别分低的已经在上一步走了 confirm（落草稿），不会误执行。
-  if(!HasIntent(text)){
-    State(RequireWake?"不像指令 · 已听到「"+text+"」":"未识别为指令 · 继续听");return;
-  }
+  if(spoken=="取消排队"){ClearQueued();Layout();return;}
+  // 本地只判断麦克风状态、置信度和停止口令。任何清晰的话都原样进入模型前台：
+  // 纯聊天直接答复，动作交给原桌面 MCP 执行。低置信度保留草稿人工核对。
   if(decision=="confirm"||float.IsNaN(score)||score>1){VoiceDraft(text,"已听写 · 核对后发送");return;}
+  if(correction&&ValidScore(score)&&ReviseQueued(spoken))return;
   if(correction&&(busy||key!="")&&score>=LiveRoute.Auto){
    ClearFlow();replaceKey=key;key="";LiveRequest("replace",text);return;
   }
   bool later=Regex.IsMatch(text,"^(排队|下一项)");
   if(later)text=Regex.Replace(text,@"^(排队|下一项)[，,：:\s]*","");
   if(text==""){State("请说出要排队的任务");return;}
-  if(key!=""||((busy||voiceQueue.Count>0)&&later)){EnqueueVoice(text);return;}
+  if(key!=""||(started!=""&&busy)||((busy||voiceQueue.Count>0)&&later)){EnqueueVoice(text,started!="");return;}
   LiveRequest(decision=="steer"?"steer":"send",text);
  }
 }

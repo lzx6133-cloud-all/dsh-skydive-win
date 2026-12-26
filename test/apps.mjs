@@ -3,16 +3,18 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync} from 'node:fs'
+import {execFileSync} from 'node:child_process'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {normalizeEntries, resolveInstalled, listInstalled, loadIndex, normalizeName} from '../installed-apps.mjs'
 import {apply} from '../desktop-tool.mjs'
+import {rankApplications} from '../app-ai.mjs'
 
 const dir = mkdtempSync(join(tmpdir(), 'skydive-apps-'))
 const index = join(dir, 'app-index.json')
 process.env.SKYDI_APP_INDEX = index
 const now = Date.now()
-const write = (entries, at = now) => writeFileSync(index, JSON.stringify({version: 1, at, entries}), 'utf8')
+const write = (entries, at = now) => writeFileSync(index, JSON.stringify({version: 2, at, entries}), 'utf8')
 const remove = () => { try { rmSync(index, {force: true}) } catch {} }
 process.on('exit', () => { try { rmSync(dir, {recursive: true, force: true}) } catch {} })
 
@@ -65,6 +67,42 @@ test('normalizeEntries keeps only existing absolute .exe targets and dedupes', (
 	assert.equal(entries.length, 2)
 	assert.deepEqual(entries.map(e => e.name).sort(), ['Harness', 'Quoted'])
 	assert.equal(entries.every(e => e.target === exe), true)
+})
+
+test('desktop shortcuts are labelled and preferred over Start, taskbar and registry duplicates', async () => {
+	const exe = process.execPath
+	const normalized = normalizeEntries([
+		{name: 'Harness Desktop', target: exe, source: 'desktop'},
+		{name: 'Harness Start', target: exe, source: 'start-menu'},
+		{name: 'Harness Taskbar', target: exe, source: 'taskbar'},
+		{name: 'Harness Unknown', target: exe, source: 'something-else'}
+	])
+	assert.deepEqual(normalized.map(e => e.source), ['desktop', 'start-menu', 'taskbar', 'shortcut'])
+	write([
+		{name: 'Demo', target: 'C:\\Old\\Demo.exe', source: 'start-menu'},
+		{name: 'Demo', target: 'C:\\New\\Demo.exe', source: 'desktop'},
+		{name: 'Demo', target: 'C:\\Registry\\Demo.exe', source: 'app-paths'}
+	])
+	const found = await resolveInstalled('Demo')
+	assert.equal(found.ok, true)
+	assert.equal(found.entry.target, 'C:\\New\\Demo.exe')
+	assert.equal(found.entry.source, 'desktop')
+	// Two real Desktop entries remain ambiguous; registry entries cannot dilute them.
+	write([
+		{name: 'DupDesktop', target: 'C:\\One\\Dup.exe', source: 'desktop'},
+		{name: 'DupDesktop', target: 'C:\\Two\\Dup.exe', source: 'desktop'},
+		{name: 'DupDesktop', target: 'C:\\Reg\\Dup.exe', source: 'app-paths'}
+	])
+	const ambiguous = await resolveInstalled('DupDesktop')
+	assert.equal(ambiguous.reason, 'ambiguous')
+	assert.deepEqual(ambiguous.candidates.map(e => e.target).sort(), ['C:\\One\\Dup.exe', 'C:\\Two\\Dup.exe'])
+	const entries = [
+		{name: 'Demo', target: 'C:\\Old\\Demo.exe', source: 'start-menu'},
+		{name: 'Demo', target: 'C:\\New\\Demo.exe', source: 'desktop'}
+	]
+	const ranked = rankApplications(entries, 'Demo')
+	assert.equal(ranked.length, 1)
+	assert.equal(ranked[0].entry.target, 'C:\\New\\Demo.exe')
 })
 
 test('expired index is rescanned, failures fall back to the stale index', async () => {
@@ -148,7 +186,32 @@ test('real Windows scan lists the apps a user can actually see on the Start Menu
 	if (!listed.ok) return t.skip('scanner unavailable: ' + JSON.stringify(listed.error))
 	assert.equal(listed.apps.length > 0, true, 'expected at least one installed shortcut')
 	assert.equal(existsSync(index), true)
-	assert.equal(readFileSync(index, 'utf8').includes('"version":1'), true)
+	assert.equal(readFileSync(index, 'utf8').includes('"version":2'), true)
 	const qq = await resolveInstalled('QQ')
 	if (qq.ok) assert.match(qq.entry.target, /\.exe$/i)
+})
+
+test('real scanner enumerates an explicit root descriptor array instead of dropping every .lnk', async (t) => {
+	if (process.platform !== 'win32') return t.skip('windows only')
+	const root = mkdtempSync(join(tmpdir(), 'skydive-root-'))
+	const probeIndex = join(root, 'index.json')
+	const link = join(root, 'SkydiveFixture.lnk')
+	const previousRoots = process.env.SKYDI_APP_ROOTS
+	const previousIndex = process.env.SKYDI_APP_INDEX
+	try {
+		const quote = s => s.replace(/'/g, "''")
+		const create = `$s=(New-Object -ComObject WScript.Shell).CreateShortcut('${quote(link)}');$s.TargetPath='${quote(process.execPath)}';$s.Save()`
+		execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', create], {windowsHide: true, timeout: 10000})
+		process.env.SKYDI_APP_ROOTS = root
+		process.env.SKYDI_APP_INDEX = probeIndex
+		const scanned = await loadIndex({force: true})
+		assert.equal(scanned.ok, true)
+		assert.equal(scanned.entries.some(e => e.name === 'SkydiveFixture' && e.source === 'shortcut' && e.target.toLowerCase() === process.execPath.toLowerCase()), true)
+	} finally {
+		if (previousRoots === undefined) delete process.env.SKYDI_APP_ROOTS
+		else process.env.SKYDI_APP_ROOTS = previousRoots
+		if (previousIndex === undefined) delete process.env.SKYDI_APP_INDEX
+		else process.env.SKYDI_APP_INDEX = previousIndex
+		try { rmSync(root, {recursive: true, force: true}) } catch {}
+	}
 })

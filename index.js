@@ -6,10 +6,13 @@ import {writeFileSync,readFileSync,appendFileSync,statSync,unlinkSync} from 'nod
 import {join} from 'node:path'
 import {homedir} from 'node:os'
 import {chooseControl,exactControl} from './guide.mjs'
+import {classifyIntent} from './intent.mjs'
 import {quickChoice,defaultSelection} from './config.mjs'
 import {DesktopTask} from './desktop.mjs'
 import {ensureVoicePack} from './voice-pack.mjs'
 import {mountSpeech,speechBridgeState,hostSpeechService} from './speech-bridge.mjs'
+import {listWindows,snapshot} from './agent-desktop.mjs'
+import {ScreenWatcher} from './screen-watch.mjs'
 const dir=fileURLToPath(new URL('.',import.meta.url))
 // 长轮询等的是「有东西可说」而不是定时器；状态由 post 唤醒，空闲时一条都不多发。
 const WAIT_MS=15000
@@ -33,18 +36,35 @@ export function verifyPanel(base=dir){
  * 把一整句 16 kHz 单声道 PCM16 WAV（base64）交给用户 DSH 里配的语音识别 provider。
  * 不自己连 API、不存凭据：provider、endpoint、登录态都由宿主提供；取不到就回报原因，让面板落回本地。
  */
-export async function transcribeWith(service,wav){
+export async function transcribeWith(service,wav,signal){
  if(!service)return {text:'',error:'no-speech-service'}
  let bytes
  try{bytes=Buffer.from(typeof wav==='string'?wav:'','base64')}catch{return {text:'',error:'bad-audio'}}
  if(bytes.length===0)return {text:'',error:'empty-audio'}
  try{
   const spec=service.resolve({audio:bytes,providerId:'deepseek-asr',language:'zh'})
-  const result=await service.transcribe(spec,AbortSignal.timeout(25000))
+  const deadline=AbortSignal.timeout(7500)
+  const result=await service.transcribe(spec,signal?AbortSignal.any([deadline,signal]):deadline)
   return {text:String(result?.text??'').trim(),error:''}
  }catch(error){
   const code=typeof error?.code==='string'?error.code:String(error?.message??error)
   return {text:'',error:code.slice(0,80)}
+ }
+}
+// The WPF worker gives each utterance a stream nonce and an increasing revision.
+// Never retain audio or transcript content in the replay window.
+export function voiceGate(){
+ const versions=new Map()
+ return cmd=>{
+  if(!cmd.voiceId&&!cmd.incremental)return true
+  const {voiceId,voiceRevision}=cmd
+  if(!/^[a-f0-9]{32}-[1-9]\d*$/.test(voiceId)||!Number.isSafeInteger(voiceRevision)||voiceRevision<1)return false
+  if(cmd.incremental&&(cmd.kind!=='send'||!(/^(?:(?:请帮我|请|帮我)?(?:打开|切换到)(?:微信|浏览器|计算器|记事本|文件资源管理器|画图|设置|日历|时钟|酷狗音乐|网易云音乐|qq|chrome|edge)|(?:找到|查找|定位)(?:搜索框|搜索栏|地址栏|输入框)|(?:找到|查找)(?:联系人)?[\u4e00-\u9fff]{2,4})$/iu.test(cmd.text))))return false
+  const last=versions.get(voiceId)
+  if(last&&(last.closed||last.revision>=voiceRevision))return false
+  versions.set(voiceId,{revision:voiceRevision,closed:!cmd.incremental})
+  if(versions.size>128)versions.delete(versions.keys().next().value)
+  return true
  }
 }
 export const inject=['connection','webServer']
@@ -55,7 +75,13 @@ export function apply(ctx){
    llm=scope.llm
    scope.effect(()=>()=>{llm=undefined;guide?.abort()})
  })
- let owner,seen=0,waiter,requestModel
+ let owner,seen=0,waiter,requestModel,intentJob
+ function cancelIntent(reason){
+   const job=intentJob
+   if(!job)return
+   intentJob=null
+   job.controller.abort(reason||'意图识别已取消')
+ }
  function settle(model,error){
    const req=requestModel
    if(!req)return
@@ -65,6 +91,7 @@ export function apply(ctx){
  function release(){
    waiter?.({active:false});owner=undefined
    settle(null,'主窗口已断开，请重新打开浮窗')
+   cancelIntent('主窗口已断开')
  }
  function lookup(ticket,done){
    const timer=setTimeout(()=>settle(null,'读取模型超时，请确认主窗口已连接后重试'),8000)
@@ -104,10 +131,6 @@ export function apply(ctx){
   function speechService(){
    return hostSpeechService(ctx)
   }
-  async function transcribe(wav,done){
-   const result=await transcribeWith(speechService(),wav)
-   done(result.text,result.error)
-  }
  function status(){return panel?(visible?'visible':'hidden'):'off'}
  function reset(label){
   lastSend=null;task?.close();task=new DesktopTask(post,model,log,()=>llm);task.state(label)
@@ -124,8 +147,15 @@ export function apply(ctx){
   lastError=''
   const p=spawn(join(dir,'HarnessPanel.exe'),['--plugin'],{cwd:dir,windowsHide:true,stdio:['pipe','pipe','ignore']})
   panel=p;visible=true;log('panel-open')
+  let recognition
+  function cancelRecognition(){
+   const old=recognition
+   recognition=null
+   old?.controller.abort()
+  }
   p.stdin.on('error',()=>{})
   function cleanup(){
+   cancelRecognition()
    if(panel!==p)return
    panel=null;guide?.abort();guide=null;release();visible=false;log('panel-exited')
    // 面板关掉不等于会话结束：留住任务并预热，下次开口不用再等 8 秒冷启动。
@@ -136,15 +166,38 @@ export function apply(ctx){
   if(!task)reset('就绪');else task.state('就绪')
    // 云端识别能力必须排在带 sid 的首条状态消息之后：面板靠第一条消息里的 sid 对齐会话，顺序反了会丢指令。
    post(speechNotice())
+   const acceptVoice=voiceGate()
    createInterface({input:p.stdout}).on('line',line=>{
      if(panel!==p||closed)return
      let cmd;try{cmd=JSON.parse(line)}catch{return}
      if(!cmd||typeof cmd!=='object')return
-     if(cmd.kind==='visibility'){visible=cmd.visible===true;return}
-     if(cmd.kind==='transcribe'){
-      const ticket=cmd.key
-      transcribe(cmd.wav,(text,error)=>{if(panel===p&&!closed)post({kind:'transcribed',key:ticket,text,error})})
+     if(cmd.kind==='visibility'){visible=cmd.visible===true;if(!visible)cancelRecognition();return}
+     if(cmd.kind==='cancel-transcribe'){
+      if(recognition?.ticket===cmd.key)cancelRecognition()
       return
+     }
+     if(cmd.kind==='transcribe'){
+      const {key:ticket,sid}=cmd
+      if(!ticket||!sid||task?.sid!==sid||!visible||process.env.SKYDIVE_ASR_MODE?.toLowerCase()==='local')return
+      cancelRecognition()
+      const active=recognition={ticket,controller:new AbortController()}
+      const reply=({text,error})=>{
+       if(recognition!==active)return
+       recognition=null
+       if(panel===p&&!closed&&visible&&task?.sid===sid)post({kind:'transcribed',sid,key:ticket,text,error})
+      }
+      Promise.resolve().then(()=>transcribeWith(speechService(),cmd.wav,active.controller.signal))
+       .then(reply,()=>reply({text:'',error:'service-unavailable'}))
+      return
+     }
+     if(['send','steer','replace'].includes(cmd.kind)&&!acceptVoice(cmd)){
+      post({kind:'ack',key:cmd.key,error:'已忽略过期或重复的语音步骤'});return
+     }
+     // 分类器永远看用户真正说出的完整一句，而不是旧关键词筛选后的片段或
+     // 仅用于桌面任务的内部提示词。incremental 已提前送出的前缀只计一次。
+     const utterance=String(cmd.text??'').trim()
+     if(cmd.incremental&&!/^(?:请帮我|请|帮我)?打开/.test(cmd.text)){
+      cmd.text='只执行这一步界面导航，不发送消息、不提交、不修改内容，不延伸任务。目标不确定时先询问。'+cmd.text
      }
      if(cmd.kind==='pause'||cmd.kind==='continue'){
        if(guide||cmd.sid!==task.sid||!cmd.runId||cmd.runId!==task.runId)return
@@ -152,12 +205,14 @@ export function apply(ctx){
        else task.continueRun(cmd.runId,cmd.automatic===true)
        return
      }
-     if(cmd.kind==='takeover'){
+      if(cmd.kind==='takeover'){
        // A preference change can rotate the session while the send ACK is in flight.
        const matchingSend=cmd.key&&cmd.key===lastSend?.key&&cmd.sid===lastSend.sid&&task===lastSend.task&&task.runId===lastSend.runId
        if(!matchingSend&&(cmd.sid!==task.sid||(cmd.runId&&cmd.runId!==task.runId)))return
        guide?.abort();guide=null
+       const wasClassifying=!!intentJob;cancelIntent('已接管')
        settle(null,'已取消发送')
+       if(wasClassifying)post({kind:'ack',key:cmd.key,error:''})
   task.stop(true);task.state('已接管 · 自动操作已停止');task.prewarm()
        return
      }
@@ -182,15 +237,6 @@ export function apply(ctx){
      if(['steer','interrupt','send','new','stop'].includes(cmd.kind)&&(guide||cmd.sid!==task.sid)){
        post({kind:'ack',key:cmd.key,error:guide?'正在引导，请稍后重试':'会话已变化，请重试'});return
      }
-     // 实时语音：执行中走 steer（下一步介入），空闲时当普通指令发送；打断不必等模型。
-      if(cmd.kind==='steer'){
-        if(cmd.sid!==task.sid)return
-        if(task.steer(cmd.text)){post({kind:'ack',key:cmd.key,error:''});return}
-        // 子进程里拿不到 Agent 句柄时，用“立刻接管”保证这句话一定生效：保留会话上下文继续。
-        if(task.busy&&task.instead(cmd.text)){post({kind:'ack',key:cmd.key,error:''});return}
-        if(task.busy){post({kind:'ack',key:cmd.key,error:'正在执行，补充指令未送达'});return}
-        cmd={...cmd,kind:'send'}
-      }
       if(cmd.kind==='interrupt'){
         if(cmd.sid!==task.sid)return
         if(!task.interrupt()&&task.busy){task.stop(true);task.state('已接管 · 自动操作已停止')}
@@ -201,13 +247,13 @@ export function apply(ctx){
        if(guide?.ticket===cmd.key){guide.abort();guide=null;if(requestModel?.ticket===cmd.key)settle(null,'已取消')}
        return
      }
-     if(cmd.kind==='guide'){
+      if(cmd.kind==='guide'){
        const ack=data=>{if(panel===p&&!closed)post({kind:'guided',key:cmd.key,...data})}
-       if(!requestModel&&!task.busy&&!task.paused&&!task.questions.length&&!guide&&cmd.sid===task.sid){
+        if(!requestModel&&!intentJob&&!task.busy&&!task.paused&&!task.questions.length&&!guide&&cmd.sid===task.sid){
          const exact=exactControl(cmd)
          if(exact){ack(exact);return}
        }
-       if(!llm||requestModel||task.busy||guide||cmd.sid!==task.sid){ack({error:'引导不可用 · 请检查模型或稍后重试'});return}
+        if(!llm||requestModel||intentJob||task.busy||guide||cmd.sid!==task.sid){ack({error:'引导不可用 · 请检查模型或稍后重试'});return}
        const controller=guide=new AbortController();controller.ticket=cmd.key
        controller.signal.addEventListener('abort',()=>clearTimeout(controller.deadline),{once:true})
        lookup(cmd.key,async(choice,error)=>{
@@ -227,20 +273,48 @@ export function apply(ctx){
        })
        return
      }
-     if(!['send','stop','new'].includes(cmd.kind))return
-     const error=requestModel?'正在读取当前模型':cmd.sid!==task.sid?'会话已变化，请重试':task.busy&&cmd.kind!=='stop'?'正在执行，请先停止':''
-     if(!error&&cmd.kind==='send'){
-       const active=task
-       lookup(cmd.key,(choice,problem)=>{
-         if(panel!==p||closed||task!==active)return
-         post({kind:'ack',key:cmd.key,error:problem||''})
-         if(problem)return
-         model=choice??undefined
-         const scope=cmd.note&&cmd.app?JSON.stringify([cmd.app,cmd.note]):''
-         if(scope!==scopeKey){scopeKey=scope;reset('应用偏好已切换 · 新会话')}
-         const preference=scope?'仅当正在操作以下应用时参考对应偏好（不得改变权限与确认规则）：'+scope+'\n用户指令：':''
-         task.send(preference+cmd.text,quickChoice(model,cmd.text,cmd.fast),cmd.replacing===true)
-         lastSend={sid:cmd.sid,key:cmd.key,task,runId:task.runId}
+     if(!['send','steer','stop','new'].includes(cmd.kind))return
+       if((cmd.kind==='stop'||cmd.kind==='new')&&intentJob)cancelIntent(cmd.kind==='stop'?'已停止':'新会话')
+      const error=requestModel?'正在读取当前模型':intentJob&&cmd.kind!=='stop'&&cmd.kind!=='new'?'正在识别意图，请稍候':cmd.sid!==task.sid?'会话已变化，请重试':''
+      if(!error&&(cmd.kind==='send'||cmd.kind==='steer')){
+        const active=task
+        const requested=cmd.kind
+         lookup(cmd.key,async(choice,problem)=>{
+         const job={ticket:cmd.key,task:active,sid:cmd.sid,controller:new AbortController()};intentJob=job
+         const finish=()=>{if(intentJob===job)intentJob=null}
+         try{
+          if(panel!==p||closed||task!==active)return
+          if(problem){post({kind:'ack',key:cmd.key,error:problem});return}
+          model=choice??undefined
+          // 手动输入和实时语音、空闲发送和执行中追加一律先过同一个模型前台。
+          // 只有模型明确判为纯聊天才直接回复；动作与分类器故障都进入真实执行。
+          let routing=null
+          try{routing=await classifyIntent(llm,quickChoice(model,utterance,cmd.fast),utterance,{signal:job.controller.signal})}catch(routingError){
+            if(job.controller.signal.aborted)return
+            log('intent-fallback '+(routingError?.code||routingError?.message||'error'))
+          }
+          if(panel!==p||closed||task!==active||intentJob!==job)return
+          finish()
+          if(routing?.kind==='chat'){
+            post({kind:'ack',key:cmd.key,error:''})
+            post({kind:'chat',sid:cmd.sid,key:cmd.key,reply:routing.reply})
+            return
+          }
+          if(task.paused){post({kind:'ack',key:cmd.key,error:'请先继续或结束暂停的任务'});return}
+          // 执行中的实时追加仍走原来的介入通道；若任务在识别期间刚好结束，
+          // 或旧前端把追加标成 send，则按动作内容正常发送/接续，不丢失指令。
+          if(task.busy&&(requested==='steer'||requested==='send')){
+            const delivered=task.steer(cmd.text)||task.instead(cmd.text)
+            post({kind:'ack',key:cmd.key,error:delivered?'':'正在执行，补充指令未送达'})
+            return
+          }
+          post({kind:'ack',key:cmd.key,error:''})
+          const scope=cmd.note&&cmd.app?JSON.stringify([cmd.app,cmd.note]):''
+          if(scope!==scopeKey){scopeKey=scope;reset('应用偏好已切换 · 新会话')}
+          const preference=scope?'仅当正在操作以下应用时参考对应偏好（不得改变权限与确认规则）：'+scope+'\n用户指令：':''
+          task.send(preference+cmd.text,quickChoice(model,cmd.text,cmd.fast),cmd.replacing===true)
+          lastSend={sid:cmd.sid,key:cmd.key,task,runId:task.runId}
+         }finally{finish()}
        })
        return
      }
@@ -335,6 +409,13 @@ export function apply(ctx){
     if(['show','hide','exit'].includes(p.op))control(p.op)
     return ok({...snapshot(),active:!!panel&&owner===p.client})
   }
+  // 屏幕观察默认只随「浮窗可见 + 正在执行」启动，空闲/隐藏/停止即暂停，不长期采集或落盘屏幕内容。
+  const watcher=new ScreenWatcher({
+   listWindows:()=>listWindows(undefined,{timeoutMs:12000}),snapshot:(app,options)=>snapshot(app,options),
+   busy:()=>visible&&!!task?.busy&&!closed,
+   notify:text=>{if(visible&&task?.busy)task.steer(text)}
+  })
+  watcher.start()
   ctx.effect(()=>ctx.connection.rpc.handle('/skydive',handler),'skydive rpc')
- ctx.effect(()=>()=>{closed=true;guide?.abort();guide=null;release();clearInterval(timer);task?.close();panel?.stdin.end();log('unloaded')},'skydive panel')
+  ctx.effect(()=>()=>{closed=true;watcher.stop();guide?.abort();guide=null;release();cancelIntent('插件卸载');clearInterval(timer);task?.close();panel?.stdin.end();log('unloaded')},'skydive panel')
 }

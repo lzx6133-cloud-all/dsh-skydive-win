@@ -24,9 +24,9 @@ partial class PanelApp {
   for(int i=items.Length-1;i>=Math.Max(0,items.Length-30);i--){
    object item=items[i];
    string outcome=S(item,"outcome");
-   bool failed=outcome=="error";
+   bool failed=outcome=="error"||outcome=="stale"||outcome=="ineffective";
    if(failed)historyErrors++;
-   string result=failed?"出错":outcome=="returned"?"已返回":outcome=="running"?"执行中":"未确认";
+   string result=outcome=="verified"?"已验证":outcome=="delivered"?"已投递":outcome=="ineffective"?"未生效":outcome=="stale"?"已失效":outcome=="cancelled"?"已取消":failed?"出错":outcome=="returned"?"已返回":outcome=="running"?"执行中":"未确认";
    long ms;
    if(Int64.TryParse(S(item,"elapsed"),out ms)&&ms>=0)
     result="耗时 "+(ms<1000?ms+" ms":(ms/1000.0).ToString("0.0")+" s")+"  ·  "+result;
@@ -68,7 +68,7 @@ partial class PanelApp {
   UI<Button>("ExpandTask").Click+=(o,e)=>{ExpandTask();input.Focus();};
   UI<Button>("SkipQueued").Click+=(o,e)=>{
    if(voiceQueue.Count==0)return;
-   voiceQueue.Dequeue();
+   DequeueVoice();
    Layout();
   };
   input.PreviewKeyDown+=(o,e)=>{

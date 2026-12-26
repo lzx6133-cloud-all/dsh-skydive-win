@@ -191,8 +191,10 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
    if((input.Text.Length>0||Dictating())&&MessageBox.Show(w,"退出会丢弃未发送的输入。确定退出电脑助手吗？","电脑助手",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)return;
    w.Close();
  }
- void Receive(object m){
-   if(S(m,"kind")=="guided"){Guided(m);return;}
+   void Receive(object m){
+    if(S(m,"kind")=="transcribed"){Transcribed(m);return;}
+    if(S(m,"kind")=="chat"){ChatReply(m);return;}
+    if(S(m,"kind")=="guided"){Guided(m);return;}
    if(S(m,"kind")=="question"){Ask(m);return;}
    if(S(m,"kind")=="dismiss"){Dismiss();return;}
    if(S(m,"kind")=="control"){
@@ -204,7 +206,7 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
       bool cloud=true.Equals(Get(m,"cloud"));
       // 想只用本地模型：设 SKYDIVE_ASR_MODE=local，音频就不出本机。
       if(String.Equals(Environment.GetEnvironmentVariable("SKYDIVE_ASR_MODE"),"local",StringComparison.OrdinalIgnoreCase))cloud=false;
-      if(cloud!=cloudAsr){cloudAsr=cloud;if(!live)CloseWorker();}
+      if(cloud!=cloudAsr){cloudAsr=cloud;if(!localActive)CloseWorker();}
       if(localOption!=null&&cloud&&!localOption.IsChecked&&String.IsNullOrWhiteSpace(pythonPath)==false){
         localOption.IsEnabled=true;localOption.IsChecked=true;
         localOption.Header="中文听写（云端 · 跟随 DSH 配置）";
@@ -221,7 +223,7 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
       if(S(m,"key")!=key)return;
       key="";send.IsEnabled=!Dictating();fresh.IsEnabled=!busy;
       string error=S(m,"error");
-      if(error!=""){ExpandTask();if(live){ClearFlow();liveLast="";State(error);}else{EndConversation();State(error);}return;}
+      if(error!=""){ExpandTask();if(live){FailedSteps();liveLast="";State(error);}else{EndConversation();State(error);}return;}
       if(action=="send"&&input.Text==submitted)input.Clear();
       State(compactTask?"正在启动…":busy?"正在处理…":"就绪");if(action=="steer")NextVoice();return;
    }
@@ -234,7 +236,7 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
    }
    ReadHistory(m);
    PhaseFrom(m);
-   if(next!=sid){icons.Clear();previous="";Show("");sid=next;}
+   if(next!=sid){if(live)ResetUtterance();icons.Clear();previous="";Show("");sid=next;}
    target=S(m,"title")+"  ·  "+S(m,"model");
    info.Header=sid==""?"暂无活动会话":target;
    input.ToolTip=target+"\n"+EditorKeys;
@@ -244,7 +246,7 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
    if(previous!=answer){previous=answer;Show(answer);}
    if(paused||phase=="error"||phase=="done"||wasBusy&&!busy)ExpandTask();
    RenderState(m,wasBusy,answer);
-   if(phase=="error"||paused){ClearFlow();Layout();}
+   if(phase=="error"||paused){FailedSteps();Layout();}
    else if(phase=="done")NextVoice();
  }
   void Request(string op){

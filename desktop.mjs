@@ -26,6 +26,18 @@ export function activity(data){
  const labels={ask_user_question:'等待回答',read:'读取文件',write:'写入文件',edit:'编辑文件',bash:'运行命令',apply_patch:'修改文件',search:'搜索'}
  return {icon:'tool',label:Object.hasOwn(labels,name)?labels[name]:'调用 '+name.slice(0,34)}
 }
+export function toolOutcome(message,desktop){
+ if(!desktop)return message?.isError?'error':'returned'
+ const body=Array.isArray(message?.content)?message.content[0]:message?.content
+ const value=message?.value??body?.value??body?.data??body
+ const text=typeof body==='string'?body:body?.text
+ const marker=typeof text==='string'?/^desktop [a-z_]+(?: 失败)? \[(verified|delivered|ineffective|stale|cancelled|error|returned|unknown)\]/.exec(text)?.[1]:null
+ if(value?.ok===false)return ['stale','ineffective','cancelled'].includes(value.outcome)?value.outcome:'error'
+ if(message?.isError)return ['stale','ineffective','cancelled'].includes(marker)?marker:'error'
+ if(marker)return marker
+ if(typeof text==='string'&&/^desktop [a-z_]+ 失败/.test(text))return 'error'
+ return ['verified','delivered','ineffective','stale','cancelled','error','unknown'].includes(value?.outcome)?value.outcome:'returned'
+}
 export class DesktopTask{
  constructor(post,model,log=()=>{},hostLLM=()=>null){
   this.post=post;this.choice=model;this.log=log;this.hostLLM=hostLLM;this.sid='session-'+randomUUID()
@@ -65,15 +77,15 @@ export class DesktopTask{
  // Only keep the fixed tool summary. Never retain arguments, results or window titles here.
  recordStep(entry){
   const label=entry.label.startsWith('调用 ')?'调用工具':entry.label
-  this.history.push({number:++this.historySeq,step:entry.step,label,outcome:'running',started:performance.now()})
+  this.history.push({number:++this.historySeq,step:entry.step,desktop:entry.desktop,label,outcome:'running',started:performance.now()})
   if(this.history.length>30)this.history.shift()
  }
  finishStep(step,outcome){
   const item=this.history.find(row=>row.step===step&&row.outcome==='running')
   if(item){item.outcome=outcome;item.elapsed=Math.max(0,Math.round(performance.now()-item.started))}
  }
- finishOpenSteps(){
-  for(const item of this.history)if(item.outcome==='running')this.finishStep(item.step,'unknown')
+ finishOpenSteps(cancel=false){
+  for(const item of this.history)if(item.outcome==='running')this.finishStep(item.step,cancel&&item.desktop?'cancelled':'unknown')
   this.inflight.clear()
  }
  state(status=this.status){
@@ -100,16 +112,33 @@ export class DesktopTask{
   for(const controller of this.modelRequests.values())controller.abort()
   this.modelRequests.clear()
    this.steerPending.clear();this.paused=false;this.recheck=false;this.autoAllowed=false;this.resumePending=false;this.quiet=false
-  const p=this.child;this.child=null;this.ready=false;this.busy=false;this.questions=[];this.pending.clear();this.finishOpenSteps();this.warming=false;this.finished=false
+  const p=this.child;this.child=null;this.ready=false;this.busy=false;this.questions=[];this.pending.clear();this.finishOpenSteps(true);this.warming=false;this.finished=false
   if(p){
-   try{
-    if(p.stdin.writable){
-     p.stdin.write(JSON.stringify({jsonrpc:'2.0',id:++this.seq,method:'shutdown'})+'\n')
-     p.stdin.end()
+   // Keep IPC alive until the adapter has killed its own in-flight CLI.
+   // The worker may be starting up or unresponsive, so bound the wait.
+   const id=++this.seq
+   const kill=()=>{if(p.exitCode===null)try{p.kill()}catch{}}
+   if(p.connected&&typeof p.send==='function'&&typeof p.on==='function'&&typeof p.once==='function'){
+    const timer=setTimeout(kill,400)
+    timer.unref?.()
+    const ack=m=>{
+     if(m?.op!=='desktop-cancelled'||m.id!==id)return
+     clearTimeout(timer);p.off('message',ack);kill()
     }
-   }catch{}
-   const force=setTimeout(()=>{try{if(p.exitCode===null)p.kill()}catch{}},1500)
-   force.unref?.()
+    p.on('message',ack)
+    p.once('exit',()=>{clearTimeout(timer);p.off('message',ack)})
+    try{p.send({op:'cancel',sid:this.serverSid||this.sid,id},error=>{if(error)kill()})}catch{kill()}
+   }else{
+    try{p.send?.({op:'cancel',sid:this.sid,id})}catch{}
+    try{
+     if(p.stdin.writable){
+      p.stdin.write(JSON.stringify({jsonrpc:'2.0',id:++this.seq,method:'shutdown'})+'\n')
+      p.stdin.end()
+     }
+    }catch{}
+    const force=setTimeout(kill,1500)
+    force.unref?.()
+   }
   }
   this.post({kind:'dismiss'})
   if(!keep){this.resume=false;this.prompted=false}
@@ -133,7 +162,6 @@ export class DesktopTask{
    this.cancelled=true
    this.questions=[];this.post({kind:'dismiss'})
    this.clearWatch()
-   try{this.child.send({op:'cancel',sid:this.sid,id:++this.seq})}catch{}
    this.stop(true)
    this.state('已暂停')
    return true
@@ -214,7 +242,7 @@ export class DesktopTask{
  stop(immediate=false){
   const child=this.child
   this.clearWatch();this.resume=this.prompted;this.shutdown(true)
-  if(immediate&&child?.exitCode===null)try{child.kill()}catch{}
+  if(immediate&&!child?.connected&&child?.exitCode===null)try{child.kill()}catch{}
  }
  operation(event){
   if(event.ready){
@@ -387,7 +415,7 @@ prompt(){
   this.prompted=true
   this.state('正在处理…')
   this.arm()
-  const check=this.recheck?'\n用户刚刚接管，现在要求恢复。旧画面、旧 ref 和旧坐标全部失效。先单独调用 desktop 的 snapshot 动作读取目标窗口的界面树或截图，确认成功后再调用下一次工具；遇到 STALE_REF 要重新 snapshot。每个目标窗口都要重新观察，切换窗口后重新读取。请核实进度，不得重复已完成的操作。只用 desktop 操作界面，目标不明或涉及外发、覆盖、付款等操作时先询问。':''
+  const check=this.recheck?'\n用户刚刚接管，现在要求恢复。旧画面、旧 ref 和旧坐标全部失效。每次输入前单独调用 desktop 的 snapshot 读取目标窗口，30 秒内使用这次返回的精确 ref。按键要指定已聚焦的应用。恢复期间禁用 raw；遇到 STALE_REF 要重新 snapshot。每个目标窗口都要重新观察，切换窗口后重新读取。请核实进度，不得重复已完成的操作。只用 desktop 操作界面，目标不明或涉及外发、覆盖、付款等操作时先询问。':''
   this.rpc('prompt','session/prompt',{sessionId:this.sid,contentBlocks:[{type:'text',text:policy+check+'\n用户指令：'+this.text}]})
  }
  receive({id,method,params:p}){
@@ -407,7 +435,7 @@ prompt(){
  if(p.sessionId&&p.sessionId!==this.sid&&p.sessionId!==this.serverSid)return
   if(e.type==='tool/call'){
    if(d.callId!=null&&this.inflight.has(d.callId))return
-   const entry={...activity(d),step:++this.steps}
+   const entry={...activity(d),desktop:d.name==='desktop',step:++this.steps}
    this.recordStep(entry)
    this.inflight.set(d.callId,entry)
    this.state(entry.label)
@@ -415,9 +443,10 @@ prompt(){
   if(e.type==='tool/result'){
    const id=d.message?.toolCallId??d.message?.source?.callId??d.callId
    const entry=this.inflight.get(id)
-   if(entry&&id!=null)this.finishStep(entry.step,d.message?.isError?'error':'returned')
+   const outcome=toolOutcome(d.message,entry?.desktop)
+   if(entry&&id!=null)this.finishStep(entry.step,outcome)
    this.inflight.delete(id)
-   this.state(d.message?.isError?'操作未成功 · 正在检查':'正在核对结果…')
+   this.state(({error:'操作未成功 · 正在检查',stale:'目标已失效 · 需要重新观察',ineffective:'操作未生效 · 请核对',delivered:'已投递 · 等待核对',verified:'操作已验证',cancelled:'操作已取消'})[outcome]||'正在核对结果…')
   }
   if(e.type==='turn/end')this.turnError=d.reason?.kind==='error'
   if(e.type==='step/start')this.state('正在处理…')

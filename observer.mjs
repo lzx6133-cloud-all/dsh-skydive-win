@@ -4,7 +4,7 @@ import {createHostBridge} from './provider-bridge.mjs'
 import {randomUUID} from 'node:crypto'
 const labels={click:'点击',drag:'拖动',mouseMove:'移动指针',scroll:'滚动',pressKey:'按键',typeText:'输入文本',paste:'粘贴',setValue:'填写内容',activate:'激活窗口',show:'显示窗口',launchApp:'启动应用',screenshot:'截取窗口',getScreenshot:'截取窗口',getAXState:'读取界面',getState:'查看桌面',windows:'查看窗口',apps:'查看应用'}
 // agent-desktop 的动作表：面板每一步都要有中文名和应用名，否则只剩一行“操控电脑”。
-const desktopLabels={status:'查看状态',list_apps:'查看应用',list_windows:'查看窗口',snapshot:'查看界面',find:'查找控件',click:'点击控件',double_click:'双击控件',type:'输入文本',key:'按键',scroll:'滚动',launch:'启动应用',focus:'激活窗口',screenshot:'截取窗口',raw:'操作电脑'}
+const desktopLabels={status:'查看状态',list_apps:'查看应用',list_windows:'查看窗口',snapshot:'查看界面',find:'查找控件',click:'点击控件',double_click:'双击控件',type:'输入文本',set_value:'填写内容',key:'按键',scroll:'滚动',launch:'启动应用',focus:'激活窗口',screenshot:'截取窗口',raw:'操作电脑'}
 const desktopRead=new Set(['status','list_apps','list_windows','snapshot','find','screenshot'])
 // cordis 的服务必须先声明 inject，直接读 ctx.sessionController 会抛 "cannot get property without inject"；
 // 但 SDK 精简 profile 未必提供该服务，inject 不满足会让整个插件不 apply（连 cua 事件都停）。
@@ -113,7 +113,8 @@ export function apply(ctx){
  const emit=payload=>process.stderr.write('SKYDIVE_EVENT '+JSON.stringify(payload)+'\n')
  if(process.env.SKYDIVE_RECHECK!=='1')installInstant(ctx)
  observe(ctx,emit)
- emit({ready:true,guard:!!process.send&&process.env.SKYDIVE_RECHECK==='1'})
+ // Only desktop-tool can attest that its actual dispatch guard is installed.
+ if(process.env.SKYDIVE_RECHECK!=='1')emit({ready:true,guard:false})
 }
 // A resumed SDK process starts with no trusted observations. Only an independently
 // completed CUA read can admit input. Never keep screenshots, key values or text.

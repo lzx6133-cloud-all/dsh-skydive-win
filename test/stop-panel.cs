@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
@@ -35,12 +35,86 @@ partial class PanelApp {
    Console.WriteLine("UIA marker OK, zero clicks");
   }finally{CloseRing();sample.Close();}
  }
+ void CheckSegments(MemoryStream stream){
+  BeginSpeech();ClearFlow();key=liveLast=boundary="";busy=paused=false;
+  phase="idle";input.Clear();earlyMode.IsChecked=true;wakeOnly.IsChecked=false;
+  Action<long,int,string,string> update=(id,v,k,t)=>LocalMessage(new System.Collections.Generic.Dictionary<string,object>{
+   {"kind",k},{"segment",id},{"revision",v},{"text",t},{"score",.82}});
+  var start=stream.Length;
+  update(1,1,"partial","打开微信");
+  update(1,1,"partial","打开微信");
+  if(stream.Length!=start||partialText.Text!="打开微信")throw new Exception("duplicate partial counted twice");
+  update(1,2,"partial","打开微信，找到张三");
+  if(submitted!="打开微信"||key=="")throw new Exception("first clause");
+  key="";phase="done";busy=false;
+  update(1,3,"partial","打开微信，找到张三，看看他");
+  update(1,4,"partial","打开微信，找到李四，看看他");
+  if(key!="")throw new Exception("stale candidate executed");
+  update(1,5,"partial","打开微信，找到李四，看看他昨天");
+  if(submitted!="找到李四"||key=="")throw new Exception("second clause "+submitted);
+  key="";busy=true;phase="running";
+  update(1,6,"final","打开微信，找到李四，看看他昨天发了什么");
+  if(voiceQueue.Count!=1||voiceQueue.Peek()!="看看他昨天发了什么")throw new Exception("tail lost or repeated");
+  update(1,7,"final","打开画图");
+  if(voiceQueue.Count!=1||key!="")throw new Exception("duplicate final");
+  ClearFlow();busy=false;liveLast=key="";
+  update(2,1,"local","打开微信");
+  if(key==""||submitted!="打开微信")throw new Exception("local quick command");
+  busy=true;
+  update(2,2,"final","打开微信，找到张三，看看昨天的消息");
+  update(3,1,"final","不对，是李四");
+  if(voiceQueue.Count!=1||voiceQueue.Peek()!="找到李四，看看昨天的消息"||submitted!="打开微信")throw new Exception("pending correction");
+  busy=false;key="";phase="done";NextVoice();
+  if(submitted!="找到李四，看看昨天的消息")throw new Exception("corrected tail not sent");
+  key="";liveLast="";start=stream.Length;
+  int testVersion=0;
+  foreach(string t in new[]{"发送给张三","付款一元","删除文件","打开微信，然后发送消息","打开微信，不对，是记事本"}){
+   update(4,++testVersion,"partial",t);update(4,++testVersion,"partial",t);
+  }
+  if(stream.Length!=start)throw new Exception("unsafe early dispatch");
+  update(4,++testVersion,"empty_segment","");
+  update(5,1,"local","打开设置");
+  if(submitted!="打开设置"||key=="")throw new Exception("local route");
+  key="";busy=true;start=stream.Length;
+  update(6,1,"local","停");
+  if(stream.Length==start||action!="interrupt"||boundary==""||!liveWanted)throw new Exception("local stop behind slow cloud");
+  key="";busy=false;
+  LocalMessage(new System.Collections.Generic.Dictionary<string,object>{{"kind","flushed"},{"ticket",boundary}});
+  start=stream.Length;
+  update(5,3,"final","打开浏览器");
+  update(6,3,"final","打开记事本");
+  if(stream.Length!=start)throw new Exception("late command escaped stop");
+  earlyMode.IsChecked=false;
+  update(7,1,"local","打开微信");
+  if(key!="")throw new Exception("disabled early mode");
+  update(7,2,"final","打开浏览器");
+  if(submitted!="打开浏览器"||key=="")throw new Exception("cloud correction");
+  key="";liveLast="";earlyMode.IsChecked=true;
+  update(8,1,"local","打开微信");
+  key="";start=stream.Length;
+  update(8,2,"final","打开微信支付");
+  if(stream.Length!=start||input.Text!="打开微信支付")throw new Exception("changed prefix must go to draft");
+  input.Clear();ClearFlow();BeginSpeech();busy=true;liveLast="";
+  Console.WriteLine("Dual channel early clauses, correction, stale revisions, risky actions and emergency stop OK");
+ }
  void CheckCards(MemoryStream stream){
   var helper=new System.Diagnostics.ProcessStartInfo("powershell.exe","-NoProfile -Command Start-Sleep -Seconds 30"){RedirectStandardInput=true,UseShellExecute=false,CreateNoWindow=true};
   recognizer=System.Diagnostics.Process.Start(helper);
   liveWanted=live=localActive=returned=capturing=listening=true;
   w.ShowActivated=false;w.Show();busy=true;
   try{
+   CheckSegments(stream);
+   cloudAsr=true;
+   SendAudio("utterance1","QUJD");
+   Action<string,string> reply=(id,session)=>Receive(new System.Collections.Generic.Dictionary<string,object>{{"kind","transcribed"},{"key",id},{"sid",session},{"text","选第二个"}});
+   reply("old",sid);reply("utterance1","old");
+   if(audioKey!="utterance1")throw new Exception("stale cloud reply");
+   reply("utterance1",sid);
+   if(audioKey!=""||!liveWanted)throw new Exception("cloud reply not dispatched");
+   SendAudio("utterance2","QUJD");
+   LocalMessage(new System.Collections.Generic.Dictionary<string,object>{{"kind","fallback"}});
+   if(audioKey!=""||cloudAsr||!live||!liveWanted)throw new Exception("cloud fallback stopped live");
+   reply("utterance2",sid);
    var data=new System.Collections.Generic.Dictionary<string,object>{{"token","card"},{"title","测试"},{"options",new object[]{"回到桌面","浏览器回到主页","DeepSeek Harness 主页","关闭刚打开的终端"}}};
    Action flush=()=>LocalMessage(new System.Collections.Generic.Dictionary<string,object>{{"kind","flushed"},{"ticket",boundary}});
    Action<string> say=text=>LocalMessage(new System.Collections.Generic.Dictionary<string,object>{{"kind","final"},{"text",text},{"score",0.82}});
@@ -105,6 +179,12 @@ partial class PanelApp {
   var state=new System.Collections.Generic.Dictionary<string,object>{{"kind","state"},{"sid",sid},{"busy",true},{"phase","running"},{"steps",0},{"runId","test-task"},{"status","running"}};
   Receive(state);
   if(!compactTask||input.Text!=""||UI<Button>("Take").Visibility!=Visibility.Visible)throw new Exception("compact");
+  // A conversational reply belongs to the intentional model call completed
+  // while the original task is still running; busy must not discard it.
+  var readWas=readAloud.IsChecked;readAloud.IsChecked=false;
+  ChatReply(new System.Collections.Generic.Dictionary<string,object>{{"kind","chat"},{"sid",sid},{"key","busy-chat"},{"reply","任务执行期间的聊天答复"}});
+  readAloud.IsChecked=readWas;
+  if(reply.Text!="任务执行期间的聊天答复"||status.Text!="已回复")throw new Exception("busy chat reply was dropped");
   var pause=UI<Button>("PauseTaskButton");
   if(pause.Visibility!=Visibility.Visible||!pause.IsEnabled)throw new Exception("pause missing in compact mode");
   state["history"]=new object[]{new System.Collections.Generic.Dictionary<string,object>{{"number",1},{"outcome","error"},{"label","读取文件"},{"elapsed",123}}};
@@ -141,11 +221,17 @@ partial class PanelApp {
  }
  void CheckFlow(MemoryStream stream){
   live=liveWanted=true;key=liveLast="";busy=false;input.Clear();ClearFlow();
-  var start=stream.Length;
-  LiveFinal("今天天气很好",.82f);
+  // No local keyword whitelist: clear chatter and colloquial commands all reach
+  // the model router intact. Only the model decides chat vs desktop action.
+  foreach(string phrase in new[]{"今天天气很好","帮我弄一下网易云","让电脑静音","把音量调高点","谢谢你的陪伴"}){
+   key=liveLast="";submitted="";input.Clear();var before=stream.Length;
+   LiveFinal(phrase,.82f);
+   if(submitted!=phrase||key==""||stream.Length==before||input.Text!="")throw new Exception("speech dropped before model router: "+phrase);
+  }
+  key=liveLast="";submitted="";input.Clear();
   LiveFinal("打开微信，今天天气很好",.82f);
-  if(submitted!="打开微信"||key=="")throw new Exception("joined speech");
-  key=liveLast="";start=stream.Length;
+  if(submitted!="打开微信，今天天气很好"||key=="")throw new Exception("compound speech was clipped locally");
+  key=liveLast="";var start=stream.Length;
   wakeOnly.IsChecked=true;
   LiveFinal("打开浏览器",.82f);
   LiveFinal("小鲸打开微信",.82f);
@@ -164,7 +250,8 @@ partial class PanelApp {
   PreviewVoice("大肥鱼打开微信");
   if(stream.Length==start||submitted!="打开微信")throw new Exception("missing early command");
   LiveFinal("大肥鱼，打开微信，今天天气很好",.82f);
-  if(voiceQueue.Count!=0)throw new Exception("duplicate final");
+  if(voiceQueue.Count!=1||voiceQueue.Peek()!="今天天气很好")throw new Exception("speech after early prefix was dropped");
+  key="pending-correction";liveLast="";ClearFlow();input.Clear();
   wakeOnly.IsChecked=false;
   LiveFinal("不对改成打开浏览器",.82f);
   if(action!="replace"||replaceKey=="")throw new Exception("correction");

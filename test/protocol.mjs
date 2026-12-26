@@ -423,3 +423,28 @@ test('云端识别：文本回传，缺服务/空音频/provider 异常各自回
  const bad={resolve:()=>({}),transcribe:async()=>{const e=new Error('boom');e.code='rate-limited';throw e}}
  assert.deepEqual(await transcribeWith(bad,'QUJD'),{text:'',error:'rate-limited'})
 })
+
+import {voiceGate} from '../index.js'
+test('voice revisions are independent per segment and closed after final delivery',()=>{
+ const gate=voiceGate()
+ const step={kind:'send',voiceId:'a'.repeat(32)+'-1',voiceRevision:2,incremental:true,text:'打开微信'}
+ assert.ok(gate(step))
+ assert.ok(!gate(step))
+ assert.ok(!gate({...step,voiceRevision:1}))
+ assert.ok(!gate({...step,voiceRevision:3,text:'付款一元'}))
+ assert.ok(gate({...step,voiceRevision:3,text:'找到张三'}))
+ assert.ok(gate({...step,voiceRevision:4,incremental:false,text:'看看昨天的消息'}))
+ assert.ok(!gate({...step,voiceRevision:5}))
+ assert.ok(gate({...step,voiceId:'a'.repeat(32)+'-2'}))
+ assert.ok(gate({kind:'send',text:'普通输入'}))
+})
+
+test('taking over aborts pending provider audio',async()=>{
+ const controller=new AbortController()
+ const service={resolve:x=>x,transcribe:(_spec,signal)=>new Promise((_,reject)=>{
+  signal.addEventListener('abort',()=>reject(Object.assign(Error('stopped'),{code:'cancelled'})),{once:true})
+ })}
+ const result=transcribeWith(service,'QUJD',controller.signal)
+ controller.abort()
+ assert.deepEqual(await result,{error:'cancelled',text:''})
+})

@@ -1,6 +1,9 @@
 Push-Location -LiteralPath $PSScriptRoot
 try {
 $f="C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
+New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot "vendor") | Out-Null
+& "$f\csc.exe" /nologo /target:exe /platform:x64 /optimize+ /out:vendor\skydive-fast.exe /r:System.Web.Extensions.dll fast-desktop.cs
+if ($LASTEXITCODE -ne 0) { throw "fast desktop helper build failed: $LASTEXITCODE" }
 & "$f\csc.exe" /nologo /target:winexe /win32icon:whale-pointer.ico /platform:x64 /out:HarnessPanel.exe /r:System.Web.Extensions.dll /r:"$f\WPF\WindowsBase.dll" /r:"$f\WPF\PresentationCore.dll" /r:"$f\WPF\PresentationFramework.dll" /r:System.Xaml.dll /r:"$f\WPF\System.Speech.dll" /r:"$f\WPF\UIAutomationClient.dll" /r:"$f\WPF\UIAutomationTypes.dll" TaskPanel.cs VoiceFlow.cs Replies.cs Modes.cs panel.cs VoicePolicy.cs LiveRoute.cs Conversation.cs LocalSpeech.cs
 if ($LASTEXITCODE -ne 0) { throw "csc failed: $LASTEXITCODE" }
 # Integrity manifest: the plugin hashes the exe and every *.xaml at load time and refuses to start on a mismatch.

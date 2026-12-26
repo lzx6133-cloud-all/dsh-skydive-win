@@ -291,6 +291,7 @@ partial class PanelApp {
  }
  void PauseTask(string reason){
   if(!busy||token!=""||Guiding||runId==""||pauseSent==runId)return;
+  if(live)ResetUtterance();
   pauseSent=runId;quietWindow=reason=="move"?GetForegroundWindow():IntPtr.Zero;
   try{output.WriteLine(json.Serialize(new{kind="pause",sid,runId,reason}));State("正在暂停…");}
   catch(IOException){pauseSent="";State("连接中断 · 请检查操作状态");}

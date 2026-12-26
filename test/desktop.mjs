@@ -100,21 +100,21 @@ T('home()：默认落在 ~/.dsh/skydive-private/agent-desktop，显式变量优�
 	assert.equal(r.status, 0, r.stderr)
 	const {dir, expect} = JSON.parse(r.stdout)
 	assert.equal(dir, expect)
-	// CLI 确实要求状态根存在，所以这里跟踪"现状：home() 顺手建目录"；
-	// 但预建目录会让 CLI 首启报 PERM_DENIED —— 见下面那条 todo，别把现状当成应该。
-	assert.equal(existsSync(dir), true, '现状：home() 顺手建目录（首启会踩 DACL，见 todo）')
-
 	if (process.env.AGENT_DESKTOP_HOME) assert.equal(adapter.home(), process.env.AGENT_DESKTOP_HOME)
 })
 
-// 已确认的真机缺陷（待 A 修，先登记不拦闸门）：
-// 由别的进程 mkdir 出来的状态根，agent-desktop 会判定
-//   state_root_privacy.ok = false / code PERM_DENIED
-//   "private file DACL grants an untrusted principal"
-// 也就是说新机器首启时每次调用都会踩到；修法：不预建，或建完用 icacls 只留
-// 当前用户 + SYSTEM + Administrators（去掉继承）。
-// 本地能复现：删掉 ~/.dsh/skydive-private/agent-desktop 后再跑 status。
-test.todo('home() 不预建状态根（预建的 DACL 会让 CLI 首启 PERM_DENIED）—— 待 A')
+T('home() 不预建状态目录，首次启动时交给 CLI 建立', noAdapter, () => {
+	const before=process.env.AGENT_DESKTOP_HOME
+	const missing=join(tmpdir(),'skydive-uncreated-'+process.pid+'-'+Date.now())
+	try{
+		process.env.AGENT_DESKTOP_HOME=missing
+		assert.equal(adapter.home(),missing)
+		assert.equal(existsSync(missing),false)
+	}finally{
+		if(before===undefined)delete process.env.AGENT_DESKTOP_HOME
+		else process.env.AGENT_DESKTOP_HOME=before
+	}
+})
 
 T('run()：超时返回 TIMEOUT 且不抛，进程被收掉', noAdapter, async () => {
 	// 用 node 自己当"不返回的可执行文件"，不依赖 CLI 有没有 wait 子命令
@@ -265,6 +265,7 @@ T('CLI 的 ok:false 会原样透传 code（APP_NOT_FOUND）', noTool || noBinary
 		assert.equal(r.action, 'snapshot')
 		assert.equal(r.error.code, raw.error.code, '工具层不许把 CLI 的错误码改写掉')
 	} finally {
+		adapter.shutdownResident()
 		if (previous === undefined) delete process.env.AGENT_DESKTOP_HOME
 		else process.env.AGENT_DESKTOP_HOME = previous
 	}

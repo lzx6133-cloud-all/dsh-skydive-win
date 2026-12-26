@@ -46,19 +46,19 @@ const add = spec => (steps.push(spec), spec)
 
 // 1) 单元测试：protocol / modes / instant / 通用模型桥
 add({
-  label: 'node --test test/protocol.mjs test/modes.mjs test/instant.mjs test/apps.mjs test/provider-bridge.mjs',
+  label: 'node --test 协议/模式/应用识别/意图分类/常驻MCP/观察器/模型桥',
   cmd: process.execPath,
-  args: ['--test', 'test/protocol.mjs', 'test/modes.mjs', 'test/instant.mjs', 'test/apps.mjs', 'test/provider-bridge.mjs'],
-  files: ['test/protocol.mjs', 'test/modes.mjs', 'test/instant.mjs', 'test/apps.mjs', 'test/provider-bridge.mjs'],
+  args: ['--test', 'test/protocol.mjs', 'test/modes.mjs', 'test/instant.mjs', 'test/apps.mjs', 'test/app-ai.mjs', 'test/app-general.mjs', 'test/fast-desktop.mjs', 'test/screen-watch.mjs', 'test/provider-bridge.mjs', 'test/intent.mjs', 'test/mcp-resident.mjs', 'test/intent-routing.mjs'],
+  files: ['test/protocol.mjs', 'test/modes.mjs', 'test/instant.mjs', 'test/apps.mjs', 'test/app-ai.mjs', 'test/app-general.mjs', 'test/fast-desktop.mjs', 'test/screen-watch.mjs', 'test/provider-bridge.mjs', 'test/intent.mjs', 'test/mcp-resident.mjs', 'test/intent-routing.mjs'],
   timeout: 300000,
 })
 
 // 1b) 操控层单元测试：agent-desktop 适配器 / desktop 工具契约 / 快路径
 //     适配器或工具还没落地时，文件里对应的 test 会自己 skip，不影响这一项 PASS
 add({
-  label: 'node --test test/desktop.mjs（desktop 适配器 + 工具契约 + 快路径）',
+  label: 'node --test test/desktop.mjs test/control.mjs test/guard.mjs',
   cmd: process.execPath,
-  args: ['--test', 'test/desktop.mjs'],
+  args: ['--test', 'test/desktop.mjs','test/control.mjs','test/guard.mjs'],
   files: ['test/desktop.mjs'],
   timeout: 300000,
 })
@@ -76,6 +76,7 @@ add({
 // 3) 识别准确率回归（voice-audit 负责）
 add({
   label: 'node test/accuracy.mjs',
+  env: voiceRoot().dir ? {SKYDIVE_VOICE:join(voiceRoot().dir,'voice')} : {},
   cmd: process.execPath,
   args: ['test/accuracy.mjs'],
   files: ['test/accuracy.mjs'],
@@ -86,14 +87,29 @@ add({
 // 4) 真语音包端到端识别：需要已安装目录里的 python.exe + SenseVoice 模型
 const voice = voiceRoot()
 add({
+  label: '云端语音分句、降级和超时',
+  cmd: voice.dir ? join(voice.dir,'voice','runtime','python.exe') : 'python',
+  args: ['-B','-X','utf8','test/cloud-stream.py'],
+  files: ['test/cloud-stream.py']
+})
+add({
+  label: 'SenseVoice 双通道音频回放',
+  cmd: voice.dir ? join(voice.dir,'voice','runtime','python.exe') : 'python',
+  args: ['-I','-B','-X','utf8','test/dual-replay.py'],
+  files: ['test/dual-replay.py'],
+  env: voice.dir ? {SKYDIVE_VOICE:join(voice.dir,'voice')} : {},
+  skip: voice.dir ? null : voice.from,
+  timeout: 60000
+})
+add({
   label: 'node test/asr-file.mjs',
   cmd: process.execPath,
   args: ['test/asr-file.mjs'],
   files: ['test/asr-file.mjs'],
   timeout: 600000,
-  env: voice.dir ? {SKYDIVE_PLUGIN_ROOT: voice.dir} : {},
+  env: voice.dir ? {SKYDIVE_PLUGIN_ROOT: ROOT, SKYDIVE_VOICE:join(voice.dir,'voice')} : {},
   skip: voice.dir ? null : voice.from,
-  note: voice.dir ? `SKYDIVE_PLUGIN_ROOT=${voice.dir}（${voice.from}）` : '',
+  note: voice.dir ? `语音包来源=${voice.dir}（${voice.from}）` : '',
 })
 
 // 5) WPF 面板停止/定位回归：要 csc + 交互桌面会话
@@ -154,7 +170,7 @@ async function registerDesktopTool() {
     return {name: null, why: `apply() 抛了：${error.message}`}
   }
   const def = seen.find(spec => spec?.name === 'desktop')
-  return def ? {name: 'desktop', why: '', actions: def.parameters?.properties?.action?.enum ?? []} : {name: null, why: `注册的工具名是 ${seen.map(s => s?.name).join(',') || '（空）'}`}
+  return def ? {name: 'desktop', why: '', actions: def.parameters?.properties?.action?.enum ?? def.parameters?.action?.enum ?? []} : {name: null, why: `注册的工具名是 ${seen.map(s => s?.name).join(',') || '（空）'}`}
 }
 
 async function probeNoCua() {
@@ -186,6 +202,7 @@ async function probeNoCua() {
   }
   // (b) 主进程工具表：desktop 必须真的注册得上（纯静态，不依赖本机 DSH）
   const tool = await registerDesktopTool()
+  if(tool.name==='desktop'&&!tool.actions?.length)problems.push('desktop 缺少动作枚举')
   if (tool.name === 'desktop') notes.push(`desktop 工具注册成功，action ${tool.actions.length} 个`)
   else problems.push(tool.why)
   const state = problems.length ? 'FAIL' : unavailable ? 'SKIP' : 'PASS'

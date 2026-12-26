@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const repo = resolve(fileURLToPath(new URL('..', import.meta.url)))
+const repo = resolve(process.env.SKYDIVE_TEST_ROOT || fileURLToPath(new URL('..', import.meta.url)))
 const sleep = ms => new Promise(done => setTimeout(done, ms))
 
 function findHost() {

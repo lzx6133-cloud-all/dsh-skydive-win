@@ -20,7 +20,7 @@ jobs:
       - name: Syntax check
         shell: pwsh
         run: |
-          $files = 'index.js','client.js','config.mjs','desktop.mjs','observer.mjs','speech-bundled.mjs','speech-bridge.mjs','voice-pack.mjs'
+          $files = 'index.js','client.js','config.mjs','desktop.mjs','observer.mjs','speech-bundled.mjs','speech-bridge.mjs','voice-pack.mjs','intent.mjs','mcp-resident.mjs','fast-desktop.mjs','app-ai.mjs','screen-watch.mjs','agent-desktop.mjs','desktop-tool.mjs'
           foreach ($f in $files) {
             node --check $f
             if ($LASTEXITCODE -ne 0) { throw "syntax error in $f" }
@@ -65,6 +65,7 @@ jobs:
           $files = $json[0].files.path
           $required = @(
             'index.js','client.js','config.mjs','desktop.mjs','observer.mjs','speech-bundled.mjs','speech-bridge.mjs','asr.py','voice-requirements.txt','THIRD_PARTY.md','cordis.patch.yml',
+            'intent.mjs','mcp-resident.mjs','fast-desktop.mjs','vendor/skydive-fast.exe',
             'integrity.json','HarnessPanel.exe','panel.xaml','whale-pointer.ico','whale-256.png',
             'README.md','LICENSE','docs/panel.png','docs/panel-busy.png',
             'docs/welcome.png','docs/panel-auth.png'

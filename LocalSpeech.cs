@@ -13,7 +13,7 @@ partial class PanelApp {
  bool forceCpu;
  TextBlock partialText;
  bool live;
- bool cloudAsr;
+ bool cloudAsr,cloudWorker;
  string audioKey="";
  StackPanel waveBars;
  string liveLast="";
@@ -65,13 +65,13 @@ partial class PanelApp {
   localOption.ToolTip=tip;
  }
  void CloseWorker(){
-  var p=recognizer;recognizer=null;device="";
+  CancelAudio();var p=recognizer;recognizer=null;device="";
   if(p==null)return;
   try{if(!p.HasExited)p.Kill();}catch(InvalidOperationException){}
   finally{p.Dispose();}
  }
  void StopLocal(){
-  voiceTimeout.Stop();
+  voiceTimeout.Stop();RetireSpeech();
   if(live||!returned)CloseWorker();
   live=false;boundary="";wave.Stop();
   localActive=false;listening=false;capturing=false;send.IsEnabled=true;Partial("");
@@ -80,7 +80,7 @@ partial class PanelApp {
  void StartLive(){
   if(Guiding){State("退出只读引导后可开启实时操控");return;}
   if(live||closing)return;
-  reconnect.Stop();boundary="";
+  reconnect.Stop();boundary="";BeginSpeech();
   liveLast="";live=true;localActive=true;listening=true;autoListening=false;returned=true;capturing=false;
   send.IsEnabled=false;State("实时语音 · 正在听");
   try{EnsureWorker();recognizer.StandardInput.WriteLine("stream");}
@@ -154,6 +154,7 @@ partial class PanelApp {
   RouteVoice(text,score);
  }
  void LiveStop(){
+  if(live&&recognizer!=null)ResetUtterance();
   CancelRead();CancelAuto();
   // A send may still be waiting for model selection. Takeover cancels
   // that lookup without replacing the original acknowledgement key.
@@ -162,33 +163,41 @@ partial class PanelApp {
   LiveRequest("interrupt","");
   State("已暂停 · 继续听");
  }
- void LiveRequest(string kind,string text){
+ void LiveRequest(string kind,string text,bool incremental=false,VoiceStamp stamp=null){
   if(Guiding||key!=""||sid=="")return;
   CancelRead();
   if(kind=="send"||kind=="steer"||kind=="replace"){liveLast=text;liveAt=DateTime.UtcNow.Ticks/TimeSpan.TicksPerMillisecond;}
   action=kind;key=Guid.NewGuid().ToString();submitted=text;
   send.IsEnabled=false;fresh.IsEnabled=false;
   State(kind=="steer"?"正在插入补充指令…":"正在发送…");
-  try{output.WriteLine(json.Serialize(new{kind,sid,key,runId,replaces=kind=="replace"?replaceKey:"",text,app=appName,note,fast=Fast}));}
+  stamp=stamp??CurrentStamp();
+  try{output.WriteLine(json.Serialize(new{kind,sid,key,runId,incremental,voiceId=stamp.id,voiceRevision=stamp.version,replaces=kind=="replace"?replaceKey:"",text,app=appName,note,fast=Fast}));}
   catch(IOException){key="";send.IsEnabled=true;State("主程序已断开");}
  }
- // 云端识别：一句一个 WAV，等宿主的 transcribed 回来再走同一条 LiveFinal。
- void SendAudio(string wav){
-  if(!live||String.IsNullOrEmpty(wav))return;
-  audioKey=Guid.NewGuid().ToString();
-  try{output.WriteLine(json.Serialize(new{kind="transcribe",sid,key=audioKey,wav}));}
-  catch(IOException){cloudAsr=false;LocalError("主程序已断开 · 已切回本地识别");}
+ // The capture worker serializes segments and retains PCM for local retry.
+ void CancelAudio(){
+  string ticket=audioKey;audioKey="";
+  if(ticket==""||output==null)return;
+  try{output.WriteLine(json.Serialize(new{kind="cancel-transcribe",sid,key=ticket}));}
+  catch(IOException){}catch(ObjectDisposedException){}
+ }
+ void SendAudio(string ticket,string wav){
+  if(!live||boundary!=""||!w.IsVisible||String.IsNullOrEmpty(ticket)||audioKey!="")return;
+  audioKey=ticket;
+  if(secure&&token!=""){ReturnAudio("",true);return;}
+  if(!cloudAsr||sid==""||String.IsNullOrEmpty(wav)){ReturnAudio("");return;}
+  try{output.WriteLine(json.Serialize(new{kind="transcribe",sid,key=ticket,wav}));}
+  catch(IOException){ReturnAudio("");}
+ }
+ void ReturnAudio(string text,bool privateOnly=false){
+  string ticket=audioKey;audioKey="";
+  string encoded=Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(text??""));
+  try{recognizer.StandardInput.WriteLine("reply:"+ticket+":"+(privateOnly?"-":encoded));}
+  catch(Exception){LocalError("语音连接中断");}
  }
  void Transcribed(object m){
-  if(S(m,"key")!=audioKey)return;
-  audioKey="";
-  string error=S(m,"error");
-  if(error!=""){
-   cloudAsr=false;StopLive();
-   State("云端识别不可用（"+error+"）· 已切回本地");
-   return;
-  }
-  LiveFinal(S(m,"text"),1f);
+  if(!live||boundary!=""||!w.IsVisible||audioKey==""||S(m,"sid")!=sid||S(m,"key")!=audioKey)return;
+  ReturnAudio(S(m,"error")==""?S(m,"text"):"");
  }
  void LocalError(string reason){
   CloseWorker();
@@ -209,9 +218,12 @@ partial class PanelApp {
   }catch(Exception){LocalError("本地识别未启动 · 可右键切回系统听写");}
  }
  void EnsureWorker(){
+   bool useCloud=cloudAsr&&(live||!localActive);
+   if(recognizer!=null&&cloudWorker!=useCloud)CloseWorker();
    if(recognizer==null){
-     // 云端模式只切句、不上本地模型：音频整句交给宿主，走用户 DSH 配的语音服务。
-     var args=cloudAsr?"-I -B -u -X utf8 asr.py --emit-audio":"-I -B -u -X utf8 asr.py";
+     // 双通道共用一次采集，本机出字幕并优先响应接管，宿主校正整句。
+     cloudWorker=useCloud;
+     var args=useCloud?"-I -B -u -X utf8 asr.py --emit-audio":"-I -B -u -X utf8 asr.py";
      var start=new ProcessStartInfo(pythonPath,args){
      WorkingDirectory=root,UseShellExecute=false,CreateNoWindow=true,
      RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true
@@ -243,10 +255,18 @@ partial class PanelApp {
  }
   void LocalMessage(object m){
    string kind=S(m,"kind");
-   if(kind=="audio"){SendAudio(S(m,"wav"));return;}
-   if(kind=="transcribed"){Transcribed(m);return;}
+   long id;
+   if(Int64.TryParse(S(m,"segment"),out id)){
+    if(!localActive||!w.IsVisible||!live||boundary!="")return;
+    SpeechUpdate(m,kind,id);
+    if(kind!="audio"||!speechTurns.ContainsKey(id))return;
+   }
+   if(kind=="audio"){SendAudio(S(m,"key"),S(m,"wav"));return;}
+   if(kind=="fallback"){CancelAudio();cloudAsr=false;if(device=="本地 + 云端"){device="CPU";localOption.Header="本地中文听写（SenseVoice）· CPU";}State("云端未识别 · 本地继续听");return;}
+   if(kind=="skipped"){if(live)State("语音积压 · 已跳过一句，请重说");return;}
+   if(kind=="local_failed"){if(live)State("本地重试失败 · 请检查语音包");return;}
    if(kind=="ready"){
-   device=S(m,"device")=="cuda"?"GPU":S(m,"device")=="cloud"?"云端":"CPU";
+   device=true.Equals(Get(m,"dual"))?"本地 + 云端":S(m,"device")=="cuda"?"GPU":S(m,"device")=="cloud"?"云端":"CPU";
     localOption.Header="本地中文听写（SenseVoice）· "+device;
    return;
   }
@@ -257,6 +277,7 @@ partial class PanelApp {
   if(kind=="flushed"){if(boundary==S(m,"ticket")){boundary="";UpdateHint();}return;}
   if(boundary!=""&&(kind=="partial"||kind=="final"))return;
   if(kind=="gap"||kind=="empty_segment"){
+   if(kind=="gap"){CancelAudio();RetireSpeech();}
    ResetWake();earlySent=candidate="";Partial("");if(kind=="gap")State("音频中断 · 请重说");return;
   }
   if(kind=="partial"){

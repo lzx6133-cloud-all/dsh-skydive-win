@@ -11,8 +11,12 @@ import {existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync
 import {dirname, isAbsolute, join} from 'node:path'
 import {homedir} from 'node:os'
 
-const INDEX_VERSION = 1
+// v2 records the real known-folder source so Desktop shortcuts can be preferred.
+const INDEX_VERSION = 2
 const TTL_MS = 12 * 60 * 60 * 1000
+// 磁盘索引只在文件变化时解析；解析结果在进程内复用，避免每次“打开/切到”
+// 都同步 readFileSync + JSON.parse。mtime/size 变化仍会立即失效。
+const diskCache = new Map()
 
 export function indexFile() {
 	return process.env.SKYDI_APP_INDEX || join(homedir(), '.dsh', 'skydive-private', 'app-index.json')
@@ -26,15 +30,15 @@ function scanRoots() {
 	const override = process.env.SKYDI_APP_ROOTS
 	if (override !== undefined) return override.split(';').map(s => s.trim()).filter(Boolean)
 	const roaming = process.env.APPDATA || join(homedir(), 'AppData', 'Roaming')
-	const programData = process.env.ProgramData || 'C:\\ProgramData'
-	const userProfile = process.env.USERPROFILE || homedir()
-	const publicDir = process.env.PUBLIC || 'C:\\Users\\Public'
+	// Do not derive Desktop from %USERPROFILE%: it is commonly redirected to
+	// OneDrive (or another folder). The scanner resolves these known folders via
+	// .NET, so desktop priority also works for redirected profiles.
 	return [
-		join(roaming, 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
-		join(programData, 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
-		join(userProfile, 'Desktop'),
-		join(publicDir, 'Desktop'),
-		join(roaming, 'Microsoft', 'Internet Explorer', 'Quick Launch', 'User Pinned', 'Taskbar')
+		{known: 'Desktop', source: 'desktop'},
+		{known: 'CommonDesktopDirectory', source: 'desktop'},
+		{known: 'StartMenu', source: 'start-menu'},
+		{known: 'CommonStartMenu', source: 'start-menu'},
+		{path: join(roaming, 'Microsoft', 'Internet Explorer', 'Quick Launch', 'User Pinned', 'Taskbar'), source: 'taskbar'}
 	]
 }
 
@@ -44,16 +48,30 @@ const SCAN_SCRIPT = [
 	"$ErrorActionPreference='SilentlyContinue'",
 	'[Console]::OutputEncoding=[System.Text.Encoding]::UTF8',
 	'$roots=@()',
-	'if($env:SKYDI_SCAN_ROOTS){ $roots=@($env:SKYDI_SCAN_ROOTS | ConvertFrom-Json) }',
+	'if($env:SKYDI_SCAN_ROOTS){',
+	// Windows PowerShell 5.1 emits a JSON array as ONE pipeline object. Wrapping
+	// the pipeline in @() therefore produces a nested Object[]: $item.known
+	// becomes an array, GetFolderPath is skipped, and every Desktop/Start entry
+	// silently disappears. Assign first, then let foreach enumerate its members.
+	' $items=ConvertFrom-Json -InputObject $env:SKYDI_SCAN_ROOTS',
+	' foreach($item in $items){',
+	'  if(-not $item){ continue }',
+	'  if($item -is [string]){ $roots+= [pscustomobject]@{path=$item;source=\'shortcut\'}; continue }',
+	'  $folder=[string]$item.path',
+	'  if($item.known){ try{ $folder=[Environment]::GetFolderPath([string]$item.known) }catch{ $folder=\'\' } }',
+	'  if($folder){ $roots+= [pscustomobject]@{path=$folder;source=[string]$item.source} }',
+	' }',
+	'}',
 	'$sh=New-Object -ComObject WScript.Shell',
 	'$out=New-Object System.Collections.ArrayList',
 	'foreach($root in $roots){',
-	' if(-not $root){ continue }',
-	' if(-not (Test-Path -LiteralPath $root)){ continue }',
-	' Get-ChildItem -LiteralPath $root -Recurse -Filter *.lnk -ErrorAction SilentlyContinue | ForEach-Object {',
+	' $folder=[string]$root.path; $source=[string]$root.source',
+	' if(-not $folder){ continue }',
+	' if(-not (Test-Path -LiteralPath $folder)){ continue }',
+	' Get-ChildItem -LiteralPath $folder -Recurse -Filter *.lnk -ErrorAction SilentlyContinue | ForEach-Object {',
 	'  $t=\'\'',
 	'  try{ $t=$sh.CreateShortcut($_.FullName).TargetPath }catch{}',
-	'  if($t -and $t -match \'\\.exe$\'){ [void]$out.Add([pscustomobject]@{name=[IO.Path]::GetFileNameWithoutExtension($_.Name);target=$t;source=\'shortcut\'}) }',
+	'  if($t -and $t -match \'\\.exe$\'){ [void]$out.Add([pscustomobject]@{name=[IO.Path]::GetFileNameWithoutExtension($_.Name);target=$t;source=$source}) }',
 	' }',
 	'}',
 	'foreach($hive in @(\'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\',\'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\App Paths\',\'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\')){',
@@ -64,6 +82,28 @@ const SCAN_SCRIPT = [
 	'  if($t){ $t=[Environment]::ExpandEnvironmentVariables(([string]$t).Trim(\'"\')) }',
 	'  if($t -and $t -match \'\\.exe$\'){ [void]$out.Add([pscustomobject]@{name=[IO.Path]::GetFileNameWithoutExtension($_.PSChildName);target=$t;source=\'app-paths\'}) }',
 	' }',
+	'}',
+	'foreach($hive in @(\'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\',\'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\',\'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\')){',
+	' if(-not (Test-Path -LiteralPath $hive)){ continue }',
+	' Get-ChildItem -LiteralPath $hive -ErrorAction SilentlyContinue | ForEach-Object {',
+	'  $p=Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue',
+	'  $n=[string]$p.DisplayName',
+	'  $icon=[string]$p.DisplayIcon',
+	'  if(-not $n -or -not $icon){ continue }',
+	'  $icon=[Environment]::ExpandEnvironmentVariables(($icon.Trim().Trim(\'"\')) -replace \',.*$\',\'\')',
+	'  if($icon -match \'\\.exe$\'){ [void]$out.Add([pscustomobject]@{name=$n;target=$icon;source=\'uninstall\'}) }',
+	' }',
+	'}',
+	'if($env:SystemRoot){',
+	' Get-StartApps | Where-Object { $_.AppID -match \'!\' } | ForEach-Object { [void]$out.Add([pscustomobject]@{name=$_.Name;target=(Join-Path $env:SystemRoot \'explorer.exe\');source=\'store\';appId=$_.AppID;launch=\'store\'}) }',
+	'}',
+	'foreach($r in @($out)){',
+	' try{',
+	'  $v=[Diagnostics.FileVersionInfo]::GetVersionInfo($r.target)',
+	'  if($v.ProductName){ $r | Add-Member -NotePropertyName productName -NotePropertyValue ([string]$v.ProductName).Trim() -Force }',
+	'  if($v.FileDescription){ $r | Add-Member -NotePropertyName description -NotePropertyValue ([string]$v.FileDescription).Trim() -Force }',
+	'  if($v.CompanyName){ $r | Add-Member -NotePropertyName publisher -NotePropertyValue ([string]$v.CompanyName).Trim() -Force }',
+	' }catch{}',
 	'}',
 	'$out | ConvertTo-Json -Compress -Depth 3'
 ].join('\n')
@@ -136,17 +176,32 @@ export function normalizeEntries(rows) {
 		const target = typeof row?.target === 'string' ? row.target.trim().replace(/^"(.*)"$/, '$1') : ''
 		if (!name || !target || !/\.exe$/i.test(target) || !isAbsolute(target)) continue
 		if (!isExeFile(target)) continue
-		const key = normalizeName(name) + '\u0000' + target.toLowerCase()
+		const store = row?.source === 'store' && row?.launch === 'store' && /^[A-Za-z0-9_.!-]{1,180}$/.test(String(row?.appId || ''))
+		const key = normalizeName(name) + '\u0000' + (store ? 'store:' + row.appId.toLowerCase() : target.toLowerCase())
 		if (seen.has(key)) continue
 		seen.add(key)
-		out.push({name, target, source: row?.source === 'app-paths' ? 'app-paths' : 'shortcut'})
+		const sources = new Set(['desktop', 'start-menu', 'taskbar', 'app-paths', 'uninstall'])
+		const entry = {name, target, source: store ? 'store' : sources.has(row?.source) ? row.source : 'shortcut'}
+		if (store) Object.assign(entry, {launch: 'store', appId: String(row.appId)})
+		// 版本资源是应用自己公布的只读元数据；截断，避免异常二进制撑大索引或发给模型的上下文。
+		for (const field of ['productName', 'description', 'publisher']) {
+			if (typeof row?.[field] === 'string' && row[field].trim()) entry[field] = row[field].trim().slice(0, 160)
+		}
+		out.push(entry)
 	}
 	return out
 }
 
 function readIndex(file, allowStale = false) {
 	try {
-		const doc = JSON.parse(readFileSync(file, 'utf8'))
+		const info = statSync(file)
+		let cached = diskCache.get(file)
+		if (!cached || cached.mtimeMs !== info.mtimeMs || cached.size !== info.size) {
+			const doc = JSON.parse(readFileSync(file, 'utf8'))
+			cached = {doc, mtimeMs: info.mtimeMs, size: info.size}
+			diskCache.set(file, cached)
+		}
+		const doc = cached.doc
 		if (!doc || doc.version !== INDEX_VERSION || !Array.isArray(doc.entries)) return null
 		if (!allowStale && !(Date.now() - Number(doc.at || 0) < TTL_MS)) return null
 		return {ok: true, entries: doc.entries, at: Number(doc.at || 0), scanned: false, stale: allowStale && !(Date.now() - Number(doc.at || 0) < TTL_MS)}
@@ -161,6 +216,8 @@ function writeIndex(file, doc) {
 		const tmp = `${file}.${process.pid}.tmp`
 		writeFileSync(tmp, JSON.stringify(doc), 'utf8')
 		renameSync(tmp, file)
+		const info = statSync(file)
+		diskCache.set(file, {doc, mtimeMs: info.mtimeMs, size: info.size})
 	} catch {}
 }
 
@@ -205,6 +262,20 @@ function exeBase(target) {
 	return parts[parts.length - 1] || ''
 }
 
+// A real Desktop shortcut is the user's directly launchable entry. Hide older
+// Start-menu, taskbar or registry duplicates of the same target or display name
+// from both name resolution and model candidate ranking. Unrelated apps that
+// happen to share an executable basename are not removed.
+export function preferDesktopEntries(entries) {
+	const list = Array.isArray(entries) ? entries.filter(Boolean) : []
+	const desktop = list.filter(entry => entry.source === 'desktop')
+	if (!desktop.length) return list
+	const desktopTargets = new Set(desktop.map(entry => String(entry.target || '').toLowerCase()).filter(Boolean))
+	const desktopNames = new Set(desktop.map(entry => normalizeName(entry.name)).filter(Boolean))
+	return list.filter(entry => entry.source === 'desktop'
+		|| (!desktopTargets.has(String(entry.target || '').toLowerCase()) && !desktopNames.has(normalizeName(entry.name))))
+}
+
 // 名称解析：归一化后与应用快捷方式名或可执行文件名完全相等才算命中；
 // 不做模糊/前缀匹配（避免「QQ」误命中「QQ音乐」「QQ浏览器」）。同名多目标算歧义。
 export async function resolveInstalled(app, options = {}) {
@@ -212,22 +283,38 @@ export async function resolveInstalled(app, options = {}) {
 	if (!q) return {ok: false, reason: 'not_found'}
 	const index = await loadIndex({force: !!options.force, scanner: options.scanner})
 	if (!index.ok) return {ok: false, reason: 'index_failed', error: index.error}
-	const hits = new Map()
-	for (const entry of index.entries) {
-		if (normalizeName(entry.name) === q || normalizeName(exeBase(entry.target)) === q) {
-			const key = entry.target.toLowerCase()
-			if (!hits.has(key)) hits.set(key, entry)
-		}
-	}
-	if (hits.size === 1) return {ok: true, entry: [...hits.values()][0]}
-	if (hits.size > 1) return {ok: false, reason: 'ambiguous', candidates: [...hits.values()].map(e => ({name: e.name, target: e.target}))}
+	const hits = lookupIndex(index.entries).get(q) || new Map()
+	const candidates = preferDesktopEntries([...hits.values()])
+	if (candidates.length === 1) return {ok: true, entry: candidates[0]}
+	if (candidates.length > 1) return {ok: false, reason: 'ambiguous', candidates: candidates.map(e => ({name: e.name, target: e.target}))}
 	return {ok: false, reason: 'not_found'}
 }
 
 export function clearIndexCache() {
-	// 索引本身在磁盘上按 TTL 缓存；这里只清掉 require 缓存不需要，占位给测试调用。
+	diskCache.delete(indexFile())
 	try {
 		if (existsSync(indexFile())) return true
 	} catch {}
 	return false
+}
+
+// 名称解析用的倒排表与索引数组同生命周期；不会把条目当字符串反复归一化。
+const lookupCache = new WeakMap()
+function lookupIndex(entries) {
+	let lookup = lookupCache.get(entries)
+	if (lookup) return lookup
+	lookup = new Map()
+	const add = (name, entry) => {
+		if (!name) return
+		let hits = lookup.get(name)
+		if (!hits) lookup.set(name, hits = new Map())
+		const key = String(entry.target).toLowerCase()
+		if (!hits.has(key)) hits.set(key, entry)
+	}
+	for (const entry of entries) {
+		add(normalizeName(entry.name), entry)
+		add(normalizeName(exeBase(entry.target)), entry)
+	}
+	lookupCache.set(entries, lookup)
+	return lookup
 }

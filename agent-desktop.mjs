@@ -7,6 +7,35 @@
 // 约定：任何函数都不抛异常。失败一律返回
 //   {ok:false, error:{code, message, hint?, detail?}, ...}
 import {spawn} from 'node:child_process'
+import {AsyncLocalStorage} from 'node:async_hooks'
+import {residentCall, residentStats, shutdownResident} from './mcp-resident.mjs'
+
+// One SDK worker owns its adapter children. Never terminate a user application.
+const scope = new AsyncLocalStorage()
+const active = new Set()
+let retired = false
+export function withSignal(signal, fn) {
+	return scope.run(signal, fn)
+}
+export function currentSignal() {
+	return scope.getStore()
+}
+export function cancelled() {
+	return retired || !!scope.getStore()?.aborted
+}
+function retire() {
+	retired = true
+	for (const cancel of [...active]) cancel()
+	shutdownResident()
+}
+if (process.send && ['0','1'].includes(process.env.SKYDIVE_RECHECK)) {
+	process.on('disconnect', retire)
+	process.on('message', message => {
+		if (message?.op !== 'cancel') return
+		retire()
+		if (process.connected) process.send({op:'desktop-cancelled', id:message.id}, () => {})
+	})
+}
 import {existsSync, mkdirSync, statSync} from 'node:fs'
 import {delimiter, dirname, isAbsolute, join} from 'node:path'
 import {homedir} from 'node:os'
@@ -106,6 +135,21 @@ function elapsed(started) {
 	return Number(process.hrtime.bigint() - started) / 1e6
 }
 
+// 新的 MCP 常驻通道用于交互式电脑操作；旧的 run(argv) 仍是 raw 和启动失败时的
+// 完整 CLI 回退。请求已经发出后若服务中断，residentCall 返回明确的失败，绝不重放
+// 写入动作。只有服务尚未启动时返回 null，才允许安全地落回 CLI。
+async function viaResident(tool, args, options = {}) {
+	if (!options.mcp) return null
+	if (cancelled() || options.signal?.aborted) return typedFailure('CANCELLED', '操作已取消', tool.replace(/^desktop_/, ''))
+	const signal = options.signal ?? scope.getStore()
+	return residentCall(tool, args, {
+		timeoutMs: options.timeoutMs,
+		headed: options.headed === true,
+		signal,
+	})
+}
+export {residentStats, shutdownResident}
+
 function parseJson(text) {
 	const trimmed = String(text || '').trim()
 	if (!trimmed) return null
@@ -145,6 +189,8 @@ function failure(code, message, started, extra = {}) {
  * @returns {Promise<{ok:boolean, command:string|null, json:any, data:any, error:any, stdout:string, stderr:string, exitCode:number|null, elapsedMs:number, truncated:boolean}>}
  */
 export function run(argv, options = {}) {
+	const signal = options.signal ?? scope.getStore()
+	if (cancelled() || signal?.aborted) return Promise.resolve(typedFailure('CANCELLED', '操作已取消', null))
 	const started = process.hrtime.bigint()
 	const args = (Array.isArray(argv) ? argv : [argv]).filter(a => a !== undefined && a !== null).map(String)
 	const timeoutMs = Number.isFinite(options.timeoutMs) ? Math.max(1, Math.round(options.timeoutMs)) : 20000
@@ -181,9 +227,18 @@ export function run(argv, options = {}) {
 		const finish = payload => {
 			if (settled) return
 			settled = true
+			active.delete(cancel)
+			signal?.removeEventListener?.('abort', cancel)
 			if (timer) clearTimeout(timer)
 			resolve(payload)
 		}
+		const cancel = () => {
+			if (settled) return
+			try { child.kill() } catch {}
+			finish(failure('CANCELLED', '操作已取消', started, {command: args[0]}))
+		}
+		active.add(cancel)
+		signal?.addEventListener?.('abort', cancel, {once:true})
 		const collect = (stream, name) => {
 			stream.setEncoding('utf8')
 			stream.on('data', chunk => {
@@ -204,7 +259,7 @@ export function run(argv, options = {}) {
 				child.kill()
 			} catch {}
 			finish({
-				...failure('TIMEOUT', `agent-desktop ${args.join(' ')} 超过 ${timeoutMs}ms 未返回`, started),
+				...failure('TIMEOUT', `agent-desktop ${args[0]} 超过 ${timeoutMs}ms 未返回`, started),
 				command: args[0] || null,
 				stdout: out,
 				stderr: err,
@@ -249,24 +304,31 @@ export function run(argv, options = {}) {
 
 // ---- 便捷封装：每个都是 1:1 的 CLI 子命令 ----
 
-export function status(options = {}) {
-	return run(['status'], {timeoutMs: 15000, ...options})
+export async function status(options = {}) {
+	return (await viaResident('desktop_status', {}, {timeoutMs: 15000, ...options})) ?? run(['status'], {timeoutMs: 15000, ...options})
 }
 
-export function listApps(app, options = {}) {
+export async function listApps(app, options = {}) {
+	const opts = {timeoutMs: 15000, ...options}
+	const resident = await viaResident('desktop_list_apps', app ? {app: String(app)} : {}, opts)
+	if (resident) return resident
 	const argv = ['list-apps']
 	if (app) argv.push('--app', String(app))
-	return run(argv, {timeoutMs: 15000, ...options})
+	return run(argv, opts)
 }
 
-export function listWindows(app, options = {}) {
+export async function listWindows(app, options = {}) {
+	const opts = {timeoutMs: 15000, ...options}
+	const resident = await viaResident('desktop_list_windows', app ? {app: String(app)} : {}, opts)
+	if (resident) return resident
 	const argv = ['list-windows']
 	if (app) argv.push('--app', String(app))
-	return run(argv, {timeoutMs: 15000, ...options})
+	return run(argv, opts)
 }
 
-export function listDisplays(options = {}) {
-	return run(['list-displays'], {timeoutMs: 15000, ...options})
+export async function listDisplays(options = {}) {
+	const opts = {timeoutMs: 15000, ...options}
+	return (await viaResident('desktop_list_displays', {}, opts)) ?? run(['list-displays'], opts)
 }
 
 // 同名应用开多个窗口时 CLI 会报 AMBIGUOUS_TARGET；这里挑一个可用窗口，
@@ -287,7 +349,20 @@ export async function resolveWindow(app, options = {}) {
 }
 
 // 默认只要可交互节点并折叠单链，这是给模型看的最小可用树。
-export function snapshot(app, options = {}) {
+export async function snapshot(app, options = {}) {
+	const args = {}
+	if (app) args.app = String(app)
+	if (options.windowId) args.window_id = String(options.windowId)
+	if (options.surface) args.surface = String(options.surface)
+	if (options.root) args.root = String(options.root)
+	if (options.interactiveOnly !== false) args.interactive_only = true
+	if (options.compact !== false) args.compact = true
+	if (options.skeleton) args.skeleton = true
+	if (options.includeBounds) args.include_bounds = true
+	if (Number.isFinite(options.maxDepth)) args.max_depth = Math.max(1, Math.round(options.maxDepth))
+	args.timeout_ms = Number.isFinite(options.deadline) ? options.deadline : 5000
+	const resident = await viaResident('desktop_snapshot', args, {timeoutMs: 20000, ...options})
+	if (resident) return resident
 	const argv = ['snapshot']
 	if (app) argv.push('--app', String(app))
 	if (options.windowId) argv.push('--window-id', String(options.windowId))
@@ -303,7 +378,25 @@ export function snapshot(app, options = {}) {
 	return run(argv, {timeoutMs: 20000, ...options})
 }
 
-export function find(app, text, options = {}) {
+export async function find(app, text, options = {}) {
+	const args = {}
+	if (app) args.app = String(app)
+	if (options.windowId) args.window_id = String(options.windowId)
+	if (options.role) args.role = String(options.role)
+	if (options.name) args.name = String(options.name)
+	if (options.value) args.value = String(options.value)
+	if (options.description) args.description = String(options.description)
+	if (options.nativeId) args.native_id = String(options.nativeId)
+	if (options.state) args.states = [].concat(options.state).map(String)
+	if (options.surface) args.surface = String(options.surface)
+	if (options.root) args.root = String(options.root)
+	if (text) args.text = String(text)
+	if (options.exact) args.exact = true
+	if (options.first) args.first = true
+	if (options.count) args.count = true
+	args.timeout_ms = Number.isFinite(options.deadline) ? options.deadline : 5000
+	const resident = await viaResident('desktop_find', args, {timeoutMs: 20000, ...options})
+	if (resident) return resident
 	const argv = ['find']
 	if (app) argv.push('--app', String(app))
 	if (options.windowId) argv.push('--window-id', String(options.windowId))
@@ -323,7 +416,10 @@ export function find(app, text, options = {}) {
 	return run(argv, {timeoutMs: 20000, ...options})
 }
 
-export function click(ref, options = {}) {
+export async function click(ref, options = {}) {
+	const wait = Number.isFinite(options.timeout) ? {timeout_ms: Math.round(options.timeout)} : {}
+	const resident = await viaResident('desktop_click', {ref_id: String(ref), ...wait}, {timeoutMs: 15000, ...options})
+	if (resident) return resident
 	const argv = ['click', String(ref)]
 	if (Number.isFinite(options.timeout)) argv.push('--timeout-ms', String(Math.round(options.timeout)))
 	if (options.headed) argv.push('--headed')
@@ -331,13 +427,18 @@ export function click(ref, options = {}) {
 }
 
 // 走 --stdin，避免命令行长度上限和引号转义问题。
-export function typeText(text, options = {}) {
+export async function typeText(text, options = {}) {
 	const ref = options.ref
 	if (!ref) return Promise.resolve(typedFailure('REF_REQUIRED', 'type 需要一个元素引用：先 snapshot 拿 @<snapshot_id>:eN', 'type'))
 	const payload = typeof text === 'string' ? text : String(text ?? '')
 	if (Buffer.byteLength(payload, 'utf8') > 10000) {
 		return Promise.resolve(typedFailure('TEXT_TOO_LONG', 'type 的文本上限是 10000 字节，请拆成多次', 'type'))
 	}
+	const args = {ref_id: String(ref), text: payload}
+	if (Number.isFinite(options.intervalMs)) args.interval_ms = Math.round(options.intervalMs)
+	if (Number.isFinite(options.timeout)) args.timeout_ms = Math.round(options.timeout)
+	const resident = await viaResident('desktop_type', args, options)
+	if (resident) return resident
 	const argv = ['type', String(ref), '--stdin']
 	if (Number.isFinite(options.intervalMs)) argv.push('--interval-ms', String(Math.round(options.intervalMs)))
 	if (Number.isFinite(options.timeout)) argv.push('--timeout-ms', String(Math.round(options.timeout)))
@@ -345,7 +446,9 @@ export function typeText(text, options = {}) {
 	return run(argv, {...options, stdin: payload})
 }
 
-export function setValue(ref, value, options = {}) {
+export async function setValue(ref, value, options = {}) {
+	const resident = await viaResident('desktop_set_value', {ref_id: String(ref), value: String(value ?? '')}, options)
+	if (resident) return resident
 	const argv = ['set-value', String(ref), '--stdin']
 	return run(argv, {...options, stdin: String(value ?? '')})
 }
@@ -357,18 +460,26 @@ export async function press(keys, options = {}) {
 	const started = process.hrtime.bigint()
 	const results = []
 	for (const combo of list) {
+		const resident = await viaResident('desktop_press', {combo, ...(options.app ? {app: String(options.app)} : {}), ...(options.force ? {force: true} : {}), ...(options.windowId ? {window_id: String(options.windowId)} : {})}, {timeoutMs: 15000, ...options})
+		if (resident) {
+			results.push({combo, ...resident})
+			if (!resident.ok) break
+			continue
+		}
 		const argv = ['press', combo]
 		if (options.app) argv.push('--app', String(options.app))
 		if (options.force) argv.push('--force')
 		if (options.headed) argv.push('--headed')
-		results.push({combo, ...(await run(argv, {timeoutMs: 15000, ...options}))})
+		const item = await run(argv, {timeoutMs: 15000, ...options})
+		results.push({combo, ...item})
+		if (!item.ok) break
 	}
 	const failed = results.find(r => !r.ok)
 	return {
 		ok: !failed,
 		command: 'press',
 		json: failed?.json || results[results.length - 1]?.json || null,
-		data: {combos: list, results: results.map(r => ({combo: r.combo, ok: r.ok, error: r.error || null}))},
+		data: {completed:results.filter(r => r.ok).length, combos: list, results: results.map(r => ({combo: r.combo, ok: r.ok, error: r.error || null}))},
 		error: failed ? failed.error : null,
 		stdout: results.map(r => r.stdout).join(''),
 		stderr: results.map(r => r.stderr).join(''),
@@ -380,7 +491,7 @@ export async function press(keys, options = {}) {
 
 // CLI 的 scroll 是「ref + 方向 + 格数」；这里同时接受 deltaX/deltaY 的写法，
 // 只取符号和大致格数，仍然落到同一条命令上。
-export function scroll(options = {}) {
+export async function scroll(options = {}) {
 	let direction = options.direction
 	let amount = options.amount
 	if (!direction) {
@@ -395,14 +506,26 @@ export function scroll(options = {}) {
 		}
 	}
 	if (!options.ref) return Promise.resolve(typedFailure('REF_REQUIRED', 'scroll 需要一个可滚动元素的引用：先 snapshot 拿 @<snapshot_id>:eN', 'scroll'))
+	const resident = await viaResident('desktop_scroll', {ref_id: String(options.ref), direction: String(direction || 'down'), ...(Number.isFinite(amount) ? {amount: Math.max(1, Math.round(amount))} : {})}, {timeoutMs: 15000, ...options})
+	if (resident) return resident
 	const argv = ['scroll', String(options.ref), '--direction', String(direction || 'down')]
 	if (Number.isFinite(amount)) argv.push('--amount', String(Math.max(1, Math.round(amount))))
 	if (options.headed) argv.push('--headed')
 	return run(argv, {timeoutMs: 15000, ...options})
 }
 
-export function launch(app, options = {}) {
+export async function launch(app, options = {}) {
 	if (!app) return Promise.resolve(typedFailure('APP_REQUIRED', 'launch 需要应用名，例如 notepad 或 Weixin.exe', 'launch'))
+	const mcpArgs = {app: String(app)}
+	if (options.activate) mcpArgs.activate = true
+	if (options.noAttach) mcpArgs.no_attach = true
+	if (options.cwd) mcpArgs.cwd = String(options.cwd)
+	if (Array.isArray(options.args) && options.args.length) mcpArgs.args = options.args.map(String)
+	const env = Object.entries(options.env || {})
+	if (env.length) mcpArgs.env = env.map(([key, value]) => `${key}=${value}`)
+	if (Number.isFinite(options.launchTimeout)) mcpArgs.timeout = Math.round(options.launchTimeout)
+	const resident = await viaResident('desktop_launch', mcpArgs, {timeoutMs: 40000, ...options})
+	if (resident) return resident
 	const argv = ['launch', String(app)]
 	if (options.activate) argv.push('--activate')
 	if (options.noAttach) argv.push('--no-attach')
@@ -415,7 +538,13 @@ export function launch(app, options = {}) {
 }
 
 // CLI 里 `focus` 是聚焦某个元素；聚焦应用窗口是 focus-window（抢焦点，需要 --headed）。
-export function focus(app, options = {}) {
+export async function focus(app, options = {}) {
+	const mcpArgs = {}
+	if (app) mcpArgs.app = String(app)
+	if (options.windowId) mcpArgs.window_id = String(options.windowId)
+	if (options.title) mcpArgs.title = String(options.title)
+	const resident = await viaResident('desktop_focus_window', mcpArgs, {headed: options.headed !== false, timeoutMs: 20000, ...options})
+	if (resident) return resident
 	const argv = ['focus-window']
 	if (app) argv.push('--app', String(app))
 	if (options.windowId) argv.push('--window-id', String(options.windowId))
@@ -424,11 +553,18 @@ export function focus(app, options = {}) {
 	return run(argv, {timeoutMs: 20000, ...options})
 }
 
-export function elementFocus(ref, options = {}) {
-	return run(['focus', String(ref)], {timeoutMs: 15000, ...options})
+export async function elementFocus(ref, options = {}) {
+	return (await viaResident('desktop_focus', {ref_id: String(ref)}, {timeoutMs: 15000, ...options})) ?? run(['focus', String(ref)], {timeoutMs: 15000, ...options})
 }
 
-export function screenshot(path, options = {}) {
+export async function screenshot(path, options = {}) {
+	const mcpArgs = {}
+	if (path) mcpArgs.output_path = String(path)
+	if (options.app) mcpArgs.app = String(options.app)
+	if (options.windowId) mcpArgs.window_id = String(options.windowId)
+	if (Number.isFinite(options.screen)) mcpArgs.screen = Math.round(options.screen)
+	const resident = await viaResident('desktop_screenshot', mcpArgs, {timeoutMs: 20000, ...options})
+	if (resident) return resident
 	const argv = ['screenshot']
 	if (path) argv.push(String(path))
 	if (options.app) argv.push('--app', String(options.app))
@@ -535,6 +671,8 @@ export default {
 	elementFocus,
 	screenshot,
 	raw,
+	residentStats,
+	shutdownResident,
 	compact,
 	snapshotMeta,
 	isStale,

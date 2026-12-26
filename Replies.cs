@@ -33,6 +33,7 @@ partial class PanelApp {
  }
  // Acknowledge a fresh audio boundary before routing between a card and desktop commands.
  void ResetUtterance(){
+  CancelAudio();RetireSpeech();
   ResetWake();
   if(!live)return;
   earlySent=candidate="";liveLast="";Partial("");

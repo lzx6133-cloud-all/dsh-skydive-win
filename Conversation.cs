@@ -146,7 +146,19 @@ partial class PanelApp {
   image.Visibility=found?Visibility.Visible:Visibility.Collapsed;
   UI<TextBlock>("Mark").Visibility=found?Visibility.Collapsed:Visibility.Visible;
  }
- void RenderState(object m,bool wasBusy,string answer){
+  void ChatReply(object m){
+   // 闲聊由另一个只读意图调用完成，任务仍在执行也可以展示答复；不能因为
+   // busy 把已经付费得到的回复丢掉。只拒绝已切走的会话和尚未确认的新输入。
+   if(sid!=S(m,"sid")||key!=""||token!="")return;
+   string answer=S(m,"reply").Replace("\r\n","\n").Replace("\r","\n").Trim();
+   if(answer.Length==0)return;
+   CancelRead();CancelAuto();
+   previous=answer;Show(answer);
+   State("已回复");
+   if(Speak(answer))return;
+   toast.Start();SyncVoice();ListenNext();
+  }
+  void RenderState(object m,bool wasBusy,string answer){
   toast.Stop();canTake=Get(m,"steps")!=null;
   var entry=Get(m,"activity");string icon=S(entry,"icon");
   ShowIcon(S(entry,"app"),"");

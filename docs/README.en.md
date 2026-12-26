@@ -11,7 +11,7 @@ Keeps DeepSeek Harness in an always-on-top Windows window: ask in a **separate s
 
 A whale icon at the bottom of the sidebar. Click it for the panel; right-click for the menu (show / hide / exit).
 
-The panel runs **its own session**: own session id, own toolset (including `desktop` computer use via agent-desktop), own session directory `~/.dsh/skydive-private/sessions`. It never touches the conversation you are in.
+The panel runs **its own session**: own session id, own toolset (including CUA computer use), own session directory `~/.dsh/skydive-private/sessions`. It never touches the conversation you are in.
 
 ## Offline voice bundle
 
@@ -40,7 +40,7 @@ You can also raise the panel without the UI: write a file to `%USERPROFILE%\.dsh
 ## Permissions and privacy
 
 - The child session inherits `sandbox-policy: workspace-write` and `approval: ask` — every out-of-scope action waits for your click in the panel.
-- agent-desktop (vercel-labs, element-level) is Windows-only: snapshot a window, then act on `@ref` ids with accessibility actions — no cursor movement, no focus stealing. Its state lives in `~/.dsh/skydive-private/agent-desktop` (`AGENT_DESKTOP_HOME` overrides); `STALE_REF` means snapshot again, `PERM_DENIED` means check that directory's DACL. Physical clicks, drags and hovers need `--headed` and still go through `requireSystemInputApproval` (auto-denied after 120 s).
+- CUA works in the background by default and does not move the system pointer; real keyboard/mouse input goes through `requireSystemInputApproval` (auto-denied after 120 s).
 - The panel makes no network requests of its own; transcripts stay in `~/.dsh/skydive-private/sessions`.
 - The sidebar RPC (`/skydive`) accepts `owner` principals only.
 - Diagnostics: `~/.dsh/skydive-health.txt` (state transitions only).

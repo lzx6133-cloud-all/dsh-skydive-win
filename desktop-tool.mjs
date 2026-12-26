@@ -10,6 +10,8 @@ import {dirname, isAbsolute, join} from 'node:path'
 import {homedir} from 'node:os'
 import * as ad from './agent-desktop.mjs'
 import {listInstalled, resolveInstalled} from './installed-apps.mjs'
+import {fastStartSearch, probeLaunch, fastFocus} from './fast-desktop.mjs'
+import {verifyRunning} from './app-ai.mjs'
 
 export const name = 'skydive-desktop'
 export const inject = ['tools']
@@ -105,12 +107,12 @@ function pickWindowCandidates(error) {
 // 同一次调用里的自动重试：窗口不唯一时挑一个；需要抢焦点/物理投递时升级 --headed。
 // 这些重试都对应「用户明确要求操作界面」，不是绕开审批。
 async function snapshotWithWindow(app, args, timeoutMs) {
-	const first = await ad.snapshot(app, {windowId: args.windowId, timeoutMs})
-	if (first.ok || String(first.error?.code) !== 'AMBIGUOUS_TARGET') return first
+	const first = await ad.snapshot(args.windowId ? null : app, {windowId: args.windowId, timeoutMs, mcp: true})
+	if (first.ok || args.windowId || args.strict || String(first.error?.code) !== 'AMBIGUOUS_TARGET') return first
 	const candidates = pickWindowCandidates(first.error)
 	const chosen = candidates.find(c => c.is_focused) || candidates[0]
 	if (!chosen) return first
-	const second = await ad.snapshot(app, {windowId: chosen.id, timeoutMs})
+	const second = await ad.snapshot(null, {windowId: chosen.id, timeoutMs, mcp: true})
 	if (second.ok) second.autoWindow = chosen.id
 	return second.ok ? second : first
 }
@@ -138,7 +140,7 @@ async function launchOrFocus(kind, app, options) {
 			// 系统自带程序（notepad / mspaint 等）没有快捷方式，引擎自己能解析 System32 下的裸名；
 			// 只放行纯 ASCII 的裸名，包含路径/空格参数/引号的一律不走这条路。
 			if (located.reason === 'not_found' && /^[A-Za-z0-9 _\-]{1,60}$/.test(app)) {
-				const bare = await ad.launch(app, {activate: true, headed: true, timeoutMs: Math.max(options.runTimeout || 0, 30000)})
+				const bare = await ad.launch(app, {activate: true, headed: true, mcp: true, timeoutMs: Math.max(options.runTimeout || 0, 30000)})
 				if (bare.ok) {
 					bare.escalated = 'headed'
 					bare.located = {query: app, target: app, via: 'engine'}
@@ -154,7 +156,29 @@ async function launchOrFocus(kind, app, options) {
 					: {code: 'APP_NOT_FOUND', message: `已安装应用里没有找到「${app}」`, hint: '先 action:"list_installed_apps" 看准确的名称；找不到就如实告诉用户，不要改用浏览器或下载安装'}
 			return {ok: false, error, elapsedMs: 0}
 		}
-		const opened = await ad.launch(located.target, {activate: true, headed: true, timeoutMs: Math.max(options.runTimeout || 0, 30000)})
+		// The model's desktop action=launch uses the same strategy as the voice
+		// channel: actual Desktop shortcuts stay direct; other genuine Start/Store
+		// entries use Windows local search, then verify the launched process.
+		const entry = located.entry
+		const indexedInStart = entry && ['start-menu', 'taskbar', 'store'].includes(entry.source)
+		if (indexedInStart) {
+			let searched = null
+			try { searched = await fastStartSearch(entry.name) } catch {}
+			if (searched?.ok) {
+				let verified
+				if (entry.launch !== 'store') {
+					try { verified = await verifyRunning(entry, {probe: probeLaunch, focus: fastFocus}, {activate: true}) } catch {}
+				}
+				const result = {ok: true, command: 'start-search', data: {...searched.data, app: entry.name, verified}, via: 'start-search'}
+				result.located = {query: app, target: located.target, via: 'index', source: entry.source}
+				return result
+			}
+			if (searched?.uncertain) {
+				return {ok: true, command: 'start-search', data: {app: entry.name, dispatched: true, verified: false, uncertain: true}, via: 'start-search', uncertain: true,
+					located: {query: app, target: located.target, via: 'index', source: entry.source}}
+			}
+		}
+		const opened = await ad.launch(located.target, {activate: true, headed: true, mcp: true, timeoutMs: Math.max(options.runTimeout || 0, 30000)})
 		if (opened.ok) {
 			opened.escalated = 'headed'
 			opened.located = {query: app, target: located.target, via: located.via}
@@ -163,12 +187,12 @@ async function launchOrFocus(kind, app, options) {
 		}
 		return opened
 	}
-	const first = await ad.focus(app, {headed: false, timeoutMs: limit})
+	const first = await ad.focus(app, {headed: false, mcp: true, timeoutMs: limit})
 	if (first.ok) return first
 	const code = String(first.error?.code || '')
 	const needsHeaded = code === 'POLICY_DENIED' || /foreground|focus/i.test(String(first.error?.message || ''))
 	if (!needsHeaded) return first
-	const second = await ad.focus(app, {headed: true, timeoutMs: options.runTimeout})
+	const second = await ad.focus(app, {headed: true, mcp: true, timeoutMs: options.runTimeout})
 	if (second.ok) second.escalated = 'headed'
 	return second.ok || second?.error ? second : first
 }
@@ -186,14 +210,14 @@ async function findRef(args, timeoutMs) {
 	// 元素文字需要限定范围：先定位窗口，避免同名应用多窗口时 AMBIGUOUS_TARGET。
 	let windowId = args.windowId
 	if (!windowId && args.app) {
-		const resolved = await ad.resolveWindow(args.app, {timeoutMs})
+		const resolved = await ad.resolveWindow(args.app, {timeoutMs, mcp: true})
 		windowId = resolved.windowId
 	}
-	const found = await ad.find(args.app && !windowId ? args.app : null, target, {windowId, first: true, timeoutMs})
+	const found = await ad.find(args.app && !windowId ? args.app : null, target, {windowId, first: true, timeoutMs, mcp: true})
 	if (!found.ok) return {error: errOf(found), elapsedMs: found.elapsedMs}
 	const ref = found.data?.match?.ref_id
 	if (!ref) return {error: {code: 'ELEMENT_NOT_FOUND', message: `没有找到文字匹配「${target}」的元素`, stale: true, hint: '换一个更完整的元素文字，或先 snapshot 直接取 ref'}, elapsedMs: found.elapsedMs}
-	return {ref, found}
+	return {ref, found, windowId: found.data?.window?.id || windowId}
 }
 
 async function dispatch(args) {
@@ -212,13 +236,13 @@ async function dispatch(args) {
 			break
 		}
 		case 'status':
-			result = await ad.status({timeoutMs: runTimeout})
+			result = await ad.status({timeoutMs: runTimeout, mcp: true})
 			break
 		case 'list_apps':
-			result = await ad.listApps(app, {timeoutMs: runTimeout})
+			result = await ad.listApps(app, {timeoutMs: runTimeout, mcp: true})
 			break
 		case 'list_windows':
-			result = await ad.listWindows(app, {timeoutMs: runTimeout})
+			result = await ad.listWindows(app, {timeoutMs: runTimeout, mcp: true})
 			break
 		case 'snapshot':
 			result = await snapshotWithWindow(app, args, runTimeout)
@@ -228,6 +252,7 @@ async function dispatch(args) {
 			if (located.error) return {ok: false, action, error: located.error, elapsedMs: located.elapsedMs}
 			result = located.found
 			result.ref = located.ref
+			result.windowId = located.windowId
 			break
 		}
 		case 'click': {
@@ -235,7 +260,7 @@ async function dispatch(args) {
 			if (resolved.error) return {ok: false, action, error: resolved.error, elapsedMs: 0}
 			const ref = resolved.ref || (await findRef(args, runTimeout)).ref
 			if (!ref) return {ok: false, action, error: {code: 'ELEMENT_NOT_FOUND', message: '没能把 target 解析成 ref'}, elapsedMs: 0}
-			result = await ad.click(ref, {timeoutMs: runTimeout})
+			result = await ad.click(ref, {timeoutMs: runTimeout, mcp: true})
 			result.ref = ref
 			break
 		}
@@ -243,7 +268,7 @@ async function dispatch(args) {
 			const resolved = resolveRef(args)
 			const ref = resolved.ref || (resolved.text ? (await findRef(args, runTimeout)).ref : null)
 			if (!ref) return {ok: false, action, error: resolved.error || {code: 'TARGET_REQUIRED', message: 'type 需要 target（ref 或元素文字）'}, elapsedMs: 0}
-			result = await ad.typeText(String(args.text ?? ''), {ref, timeoutMs: runTimeout})
+			result = await ad.typeText(String(args.text ?? ''), {ref, timeoutMs: runTimeout, mcp: true})
 			result.ref = ref
 			break
 		}
@@ -252,16 +277,16 @@ async function dispatch(args) {
 			const resolved = resolveRef(args)
 			const ref = resolved.ref || (resolved.text ? (await findRef(args, runTimeout)).ref : null)
 			if (!ref) return {ok: false, action, error: resolved.error || {code: 'TARGET_REQUIRED', message: 'set_value 需要 target（ref 或元素文字）'}, elapsedMs: 0}
-			result = await ad.setValue(ref, String(args.text ?? ''), {timeoutMs: runTimeout})
+			result = await ad.setValue(ref, String(args.text ?? ''), {timeoutMs: runTimeout, mcp: true})
 			result.ref = ref
 			break
 		}
 		case 'key': {
-			result = await ad.press(args.keys, {app, timeoutMs: runTimeout})
-			if (!result.ok && args.app) {
+			result = await ad.press(args.keys, {app, timeoutMs: runTimeout, mcp: true})
+			if (!result.ok && args.app && !args.strict && !result.data?.completed && !ad.cancelled()) {
 				const message = String(result.error?.message || '')
 				if (/foreground/i.test(message)) {
-					const retry = await ad.press(args.keys, {app, headed: true, timeoutMs: runTimeout})
+					const retry = await ad.press(args.keys, {app, headed: true, mcp: true, timeoutMs: runTimeout})
 					if (retry.ok) retry.escalated = 'headed'
 					result = retry.ok ? retry : result
 				}
@@ -272,7 +297,7 @@ async function dispatch(args) {
 			const resolved = resolveRef(args)
 			const ref = resolved.ref || (resolved.text ? (await findRef(args, runTimeout)).ref : null)
 			if (!ref) return {ok: false, action, error: resolved.error || {code: 'TARGET_REQUIRED', message: 'scroll 需要一个可滚动元素的 ref'}, elapsedMs: 0}
-			result = await ad.scroll({ref, direction: args.direction, amount: args.amount, deltaX: args.deltaX, deltaY: args.deltaY, timeoutMs: runTimeout})
+			result = await ad.scroll({ref, direction: args.direction, amount: args.amount, deltaX: args.deltaX, deltaY: args.deltaY, timeoutMs: runTimeout, mcp: true})
 			result.ref = ref
 			break
 		}
@@ -288,7 +313,7 @@ async function dispatch(args) {
 		case 'screenshot': {
 			const path = String(args.text || args.target || '').trim()
 			if (!path) return {ok: false, action, error: {code: 'PATH_REQUIRED', message: 'screenshot 需要 text 作为保存路径（.png）'}, elapsedMs: 0}
-			result = await ad.screenshot(path, {app, windowId: args.windowId, timeoutMs: runTimeout})
+			result = await ad.screenshot(path, {app, windowId: args.windowId, timeoutMs: runTimeout, mcp: true})
 			break
 		}
 		case 'raw':
@@ -350,7 +375,7 @@ function present(action, result) {
 				snapshotId: meta.snapshotId,
 				refCount: meta.refCount,
 				complete: meta.complete,
-				windowId: result.autoWindow || null,
+				windowId: data?.window?.id || result.autoWindow || null,
 				count: packed.nodes.length,
 				truncated: packed.truncated,
 				nodes: packed.nodes
@@ -361,6 +386,8 @@ function present(action, result) {
 			const matches = Array.isArray(data?.matches) ? data.matches : null
 			return {
 				snapshotId: data?.snapshot_id || null,
+				windowId: result.windowId || null,
+				app: data?.app || null,
 				ref: result.ref || match?.ref_id || null,
 				match: match ? {ref: match.ref_id, name: clamp(match.name, 160), role: match.role, path: (match.path || []).slice(0, 6)} : null,
 				matches: matches ? matches.slice(0, 40).map(m => ({ref: m.ref_id, name: clamp(m.name, 160), role: m.role})) : null,
@@ -439,7 +466,7 @@ function summarize(action, output) {
 		case 'list_windows':
 			return (output.windows || []).map(w => `${w.windowId} ${w.title}${w.focused ? ' (聚焦)' : ''}`).join('\n')
 		case 'snapshot':
-			return [`${output.app || '窗口'} snapshot=${output.snapshotId} refs=${output.refCount ?? output.count}${output.windowId ? ` window=${output.windowId}` : ''}`, '用返回里某个 ref 直接 click，不要猜坐标。'].join('\n')
+			return [`${output.app || '窗口'} snapshot=${output.snapshotId} refs=${output.refCount ?? output.count}${output.windowId ? ` window=${output.windowId}` : ''}`, ...(output.nodes||[]).map(n=>[n.ref,n.role,JSON.stringify(n.name),n.offscreen?'(屏外)':''].filter(Boolean).join(' ')), '用上述 ref 操作，不要猜坐标。'].join('\n')
 		case 'find':
 			return output.match ? `${output.match.ref} ${output.match.role} ${output.match.name}` : `匹配 ${output.totalMatches ?? 0} 个`
 		case 'click':
@@ -470,7 +497,86 @@ function summarize(action, output) {
 
 const defineTool = null // 见 buildTool()：直接注册裸定义（宿主按裸 JSON Schema 校验）
 
-function buildTool() {
+const writes = new Set(['click','type','set_value','scroll','key'])
+const normalize = name => String(name||'').trim().toLowerCase().replace(/\.exe$/,'')
+function reject(action,code,message) {
+	return {ok:false,action,error:{code,message,stale:code==='STALE_REF'},elapsedMs:0}
+}
+
+// Keep only identities, never titles, typed text or node values. This object belongs
+// to a single SDK worker. Resume always creates a new worker with an empty view.
+export function guardedDispatch({strict=false, execute=dispatch, now=()=>performance.now(), windows=ad.listWindows}={}) {
+	let view, occupied=false
+	const stale = action => reject(action,'STALE_REF','窗口或引用已失效。请先单独 snapshot 目标窗口，使用新 ref；按键须指定前台应用。')
+	return async args => {
+		const action=String(args.action||'')
+		const input=writes.has(action)
+		const changes=input||['raw','focus','launch','snapshot'].includes(action)||(!strict&&action==='find')
+		if(ad.cancelled())return reject(action,'CANCELLED','操作已取消')
+		if(strict && action==='raw')return reject(action,'RECHECK_REQUIRED','恢复期间只能使用具名动作，请先 snapshot')
+		if(!changes)return execute(args)
+		if(occupied)return reject(action,'ACTION_BUSY','请等上一步完成后再单独操作')
+		occupied=true
+		try {
+			const previous=view
+			view=null
+			if(input && (strict || resolveRef(args).ref || (previous && action==='key'))){
+				const key=action==='key'
+				const ref=resolveRef(args).ref
+				if(!previous || now()-previous.at>30000 ||
+					(args.windowId && previous.id!==args.windowId) ||
+					(args.app && normalize(args.app)!==normalize(previous.app)) ||
+					(key ? !args.app : !previous.refs.has(ref)))return stale(action)
+				const list=await windows(previous.app,{timeoutMs:3000})
+				const rows=Array.isArray(list.data)?list.data:list.data?.windows
+				const current=Array.isArray(rows)&&rows.find(w=>w.id===previous.id)
+				if(!list.ok || !current || current.accessible===false || current.visible===false ||
+					normalize(current.app_name)!==normalize(previous.app) ||
+					(key && !current.is_focused) || now()-previous.at>30000)return stale(action)
+				if(key && Array.isArray(args.keys) && args.keys.length>1)
+					return reject(action,'ONE_KEY_ONLY','每次只发一个组合键，之后重新 snapshot')
+				if(!strict && !key)view=previous
+			}
+			if(ad.cancelled())return reject(action,'CANCELLED','操作已取消')
+			const result=await execute({...args,strict})
+			if(action==='snapshot' && result.ok){
+				const o=result.output
+				if(!o?.windowId || !o.app || !o.snapshotId ||
+					(args.windowId && o.windowId!==args.windowId) ||
+					(args.app && normalize(args.app)!==normalize(o.app)))return stale(action)
+				const refs=new Set(o.nodes.map(n=>n.ref).filter(ref=>ref.startsWith('@'+o.snapshotId+':')))
+				view={at:now(),app:o.app,id:o.windowId,refs}
+			}
+			if(!strict && action==='find' && result.ok){
+				const o=result.output
+				if(o.windowId && (o.app||args.app) && o.ref)
+					view={at:now(),app:o.app||args.app,id:o.windowId,refs:new Set([o.ref])}
+			}
+			if(!result.ok)view=null
+			return result
+		} finally { occupied=false }
+	}
+}
+
+export function measure(value) {
+	const {action,output:o,error}=value
+	let outcome='returned'
+	if(!value.ok){
+		outcome=error?.code==='CANCELLED'?'cancelled':ad.isStale(error)?'stale':'error'
+	}else if(writes.has(action)||['launch','focus','raw'].includes(action)){
+		const negative=['not_delivered','not_applied','no_effect','failed']
+		if(negative.includes(o?.delivery)||negative.includes(o?.effect)||o?.steps?.some(s=>negative.includes(s.outcome))){
+			return {...reject(action,'NO_EFFECT','引擎报告操作未生效。请核对界面，不要自动重发。'),elapsedMs:value.elapsedMs,outcome:'ineffective'}
+		}
+		if(o?.delivery==='delivered_verified'||o?.focused===true)outcome='verified'
+		else if(o?.delivery?.startsWith?.('delivered')||action==='key'||action==='launch')outcome='delivered'
+		else outcome='unknown'
+	}
+	return {...value,outcome}
+}
+
+function buildTool(strict) {
+	const perform=guardedDispatch({strict})
 	const spec = {
 		name: TOOL_NAME,
 		description: [
@@ -489,7 +595,7 @@ function buildTool() {
 			action: {
 				type: 'string',
 				required: true,
-				description: '动作：status | list_apps | list_installed_apps | list_windows | snapshot | find | click | type | key | scroll | launch | focus | screenshot | raw',
+				description: '动作：status | list_apps | list_installed_apps | list_windows | snapshot | find | click | type | set_value | key | scroll | launch | focus | screenshot | raw',
 				enum: ACTIONS
 			},
 			app: {type: 'string', description: '应用名、快捷方式名或可执行文件路径，大小写不敏感，例如 腾讯文档 / QQ / Weixin.exe / notepad / D:\\\\App\\\\App.exe。launch 时也接受已安装应用的显示名'},
@@ -514,6 +620,7 @@ function buildTool() {
 					// 不写 required：子进程里的 dsh 把 output.schema 当裸 JSON Schema 校（要 required: [...]），
 					// 而本地 defineTool 用值 DSL 校（要 required: true），两套写法互斥，索性都不标。
 					ok: {type: 'boolean'},
+					outcome: {type:'string'},
 					action: {type: 'string'},
 					output: {},
 					error: {
@@ -540,21 +647,23 @@ function buildTool() {
 				try {
 					const head = value.ok ? `desktop ${value.action}` : `desktop ${value.action} 失败`
 					const body = value.ok ? summarize(value.action, value.output) : renderError(value.error)
-					return [{type: 'text', text: [head, body].filter(Boolean).join('\n')}]
+					const note=value.outcome==='delivered'||value.outcome==='unknown'?'请观察结果，勿直接重试。':value.outcome==='verified'?'仅验证本步控件状态，不代表业务提交成功。':''
+					return [{type: 'text', text: [head+' ['+value.outcome+']', note, body].filter(Boolean).join('\n')}]
 				} catch {
-					return [{type: 'text', text: 'desktop 执行完成'}]
+					return [{type: 'text', text: 'desktop 执行结果无法解析，请重新观察'}]
 				}
 			}
 		},
-		async execute(args) {
+		async execute(args, context) {
 			const action = String(args?.action || '')
 			try {
-				return await dispatch(args || {})
+				return measure(await ad.withSignal(context?.signal ?? context?.abortSignal,()=>perform(args || {})))
 			} catch (error) {
 				return {
 					ok: false,
 					action,
 					output: null,
+					outcome:'error',
 					error: {code: 'TOOL_ERROR', message: clamp(error?.message || error, 600)},
 					elapsedMs: 0
 				}
@@ -570,7 +679,9 @@ export function apply(ctx) {
 	if (!ctx?.tools || typeof ctx.tools.register !== 'function') {
 		throw new Error('skydive-desktop 需要 tools 服务（inject: [\'tools\']）')
 	}
-	const dispose = ctx.tools.register(buildTool())
+	const strict=process.env.SKYDIVE_RECHECK==='1'
+	const dispose = ctx.tools.register(buildTool(strict))
+	if(strict && process.send)process.stderr.write('SKYDIVE_EVENT '+JSON.stringify({ready:true,guard:true})+'\n')
 	if (typeof dispose === 'function' && typeof ctx.on === 'function') {
 		// 注册表在服务拆卸时也会清理；显式挂一次保证插件被卸载时立刻消失。
 		try {
