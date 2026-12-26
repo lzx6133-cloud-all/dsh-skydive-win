@@ -1,6 +1,6 @@
-# 本地开发版本 3.5.4
+# 已发布版本 3.5.4
 
-截至 2026-12-26（Asia/Shanghai），工作区版本以 `package.json` 的 `3.5.4` 为准。这是未提交、未发布的本地构建；HEAD 仍为早先正式提交版本，不能把未发布功能写成 npm 用户已经装到。
+截至 2026-12-26（Asia/Shanghai），`dsh-skydive-win@3.5.4` 已提交、推送并发布到 npm 与 GitHub Releases。发布提交为 `252f511`，标签为 `v3.5.4`；npm 发布时间为 18:41:18（Asia/Shanghai），带 SLSA provenance，包含 40 个文件。发布标签的 CI、发布工作流以及主分支的 CI 和 DSH 兼容工作流全部通过。
 
 ## 当前能力
 
@@ -19,6 +19,7 @@
 - `test/fast-desktop.mjs test/apps.mjs test/instant.mjs test/app-ai.mjs test/app-general.mjs`：54 项通过。新增用于真实 PowerShell 的 `.lnk` 根目录回归、原生 Start 搜索夹具、桌面优先、Store／开始菜单路由及不确定时不重复派发。
 - 修复后真实扫描本机 `app-index.json` v2 来源：桌面 60、开始菜单 90、App Paths 49、Store 42；此前 PowerShell 5.1 嵌套数组缺陷只得到 App Paths 与 Store。没有在这些验证中实际打开用户的应用；原生设备探测以独立查询测试，不操作用户文档。
 - `node test/run-all.mjs`：**10/10 PASS**，无跳过。`npm pack --dry-run --ignore-scripts --json` 验证 `dsh-skydive-win@3.5.4` 安装包内容（40 项，含新原生助手）；工作区运行时文件与安装副本逐项 SHA-256 一致，安装清单三项校验通过。本轮仅改 JS/原生助手与文档，沿用已交付的 3.5.3 WPF 面板。**重启 DSH 或重载插件后生效。**
+- 发布后核对：npm `latest` 为 `3.5.4`，`gitHead` 为 `252f51181503efe18c3c417cb0f626c87f1b1e64`；integrity 为 `sha512-4KBDIrGywa0wqoMFiIDorMLipa5qXMEOGdYAh6bP3uV3oThWncvbmARXfkss5QGaOcdJbONZzpgG7z8HX3ROtg==`，有 npm provenance；GitHub Release 已正式发布（非草稿/预发布）。公开 npm 包面向所有兼容用户，本机安装副本仍是该机器的桌面状态。
 
 ## 3.5.2 历史交付验证
 
@@ -61,7 +62,7 @@
 - 全量 `node test/run-all.mjs` 回归结果与通过项数写在本次交付回执；`test/fast-desktop.mjs` 已纳入闸门，覆盖预热、结果形状、预派发取消、派发后取消不重放、丢失回执不重复启动。
 - 原生测试针对本机真实 ChatGPT 窗口和自制 WinForms 测试窗；它不等于对每款应用、最小化到托盘、UAC 提权窗口或多个虚拟桌面都能成功原生切换，这类情况继续回退原执行层。
 - 本机安装副本为 `C:\Users\29707\.dsh\plugins\dsh-skydive`；更新后的运行时文件同步后需重载插件或重启 DSH 才生效。最终哈希以本次交付回执为准。
-- 没有 commit、push 或发布 npm/GitHub Release。
+- 3.5.4 之前的本地构建未单独 commit、push 或发布；其改动已包含在 3.5.4 正式发布中。
 
 ## 发布与记忆
 
