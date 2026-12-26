@@ -33,7 +33,26 @@ const silent=()=>{
  return {api,calls}
 }
 
+test('Store never focuses Explorer and fallback carries the selected AppID',async()=>{
+ const h=stub({listApps:()=>ok({apps:[{name:'explorer.exe'}]}),focus:()=>ok()})
+ const entry={name:'CalcTest',source:'store',launch:'store',appId:'Example.Test!App',target:'C:\\Windows\\explorer.exe'}
+ await openApp(entry.name,h.api,entry)
+ assert.deepEqual(h.names(),['listApps','launch'])
+ assert.deepEqual(h.calls[1][2].args,['shell:AppsFolder\\Example.Test!App'])
+})
+
+test('lost search acknowledgement or cancellation never triggers a fallback launch',async()=>{
+ const entry={name:'NoReplay',source:'start-menu',target:'C:\\Apps\\NoReplay.exe'}
+ const h=stub()
+ h.api.startSearch=async()=>{throw Error('lost reply')}
+ assert.equal((await openApp(entry.name,h.api,entry)).uncertain,true)
+ h.api.startSearch=async()=>bad('CANCELLED')
+ assert.equal((await openApp(entry.name,h.api,entry)).outcome,'cancelled')
+ assert.deepEqual(h.names(),['listApps','listApps'])
+})
+
 test('instant commands are restricted to standalone app names from a fresh user message',async()=>{
+ assert.equal(instantApp(input('请帮我打开一下“微信”。')),app)
  for(const text of ['打开微信发送消息','不对打开微信','打开微信然后点击','先打开微信','打开微信\n请退出','打开程序.exe','打开微信。删除','打开 https://example.com','打开 C:\\\\Windows\\\\notepad.exe','打开微信 然后 发消息','','打开','切到'])assert.equal(instantApp(input(text)),undefined)
  assert.equal(instantApp(input('帮我打开微信！')),app)
  assert.equal(instantApp(input('打开chrome')),'Chrome')
@@ -77,7 +96,7 @@ test('a denied launch reports the missing permission instead of pretending succe
  const {api,calls}=stub({launch:()=>bad('PERM_DENIED')})
  const out=await harness(api)([user])
  assert.match(out.text,/授权/)
- assert.equal(calls.filter(c=>c[0]==='launch').length,3)
+ assert.equal(calls.filter(c=>c[0]==='launch').length,1)
  assert.equal(out.chunks.some(c=>c.type==='tool-call-delta'),false)
 })
 

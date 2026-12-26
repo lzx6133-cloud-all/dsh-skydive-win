@@ -5,6 +5,70 @@ import {once} from 'node:events'
 import {guardedDispatch,measure,apply} from '../desktop-tool.mjs'
 import {DesktopTask,toolOutcome} from '../desktop.mjs'
 import {run} from '../agent-desktop.mjs'
+import {validPoint,visualActions} from '../screen-session.mjs'
+
+test('screen relay binds the active worker, grant, run, session and request',()=>{
+ const posted=[],replies=[]
+ const t=new DesktopTask(m=>posted.push(m))
+ const child=t.child={send:m=>replies.push(m)}
+ t.busy=true;t.runId='one'
+ const req={op:'screen-request',args:{action:'screen_frame'},id:1}
+ t.onMessage(req)
+ assert.equal(replies.pop().reply.error.code,'SCREEN_INACTIVE')
+ t.screen.set('allowed')
+ t.onMessage(req,{})
+ assert.equal(posted.length,0)
+ t.onMessage(req)
+ const response={...posted[0],reply:{ok:true}}
+ t.onMessage({...req,id:2})
+ assert.equal(replies.pop().reply.ok,false)
+ for(const k of ['grant','runId','sid','id'])t.screen.accept({...response,[k]:'old'})
+ assert.equal(replies.length,0)
+ t.screen.accept(response);t.screen.accept(response)
+ assert.equal(replies.length,1);assert.equal(replies.pop().reply.ok,true)
+ t.onMessage(req);t.paused=true;t.screen.accept(response)
+ assert.equal(replies.pop().reply.ok,false)
+ t.paused=false;t.onMessage(req);t.screen.set('')
+ assert.equal(replies.pop().reply.ok,false)
+ t.screen.accept(response)
+ assert.equal(replies.length,0)
+})
+test('frame authorization is one-shot and bounded, including drag endpoints and wheel',async()=>{
+ const frame={action:'screen_frame'},op={action:'pointer',gesture:'click',frameId:'f',x:0,y:19}
+ const image={ok:true,frameId:'f',width:30,height:20,at:Date.now(),jpeg:'/9j/AA=='}
+ let actions=0
+ const send=async q=>q.action==='screen_frame'?image:{ok:++actions>0}
+ const perform=visualActions({get:()=>({saveImage:async()=>({width:30,height:20})})},send)
+ assert.equal((await perform(op)).error.code,'STALE_FRAME')
+ for(const bad of [{x:30},{x:-1},{x:2.5},{y:20},{gesture:'hold'},{gesture:'scroll',ticks:0},{gesture:'scroll',ticks:9},{gesture:'drag',endX:0,endY:20}]){
+  await perform(frame)
+  assert.equal((await perform({...op,...bad})).error.code,'BAD_POINT')
+ }
+ assert.ok(validPoint({...op,gesture:'scroll',ticks:-8},30,20))
+ assert.ok(validPoint({...op,gesture:'drag',endX:29,endY:0},30,20))
+ await perform(frame);perform.reset()
+ assert.equal((await perform(op)).ok,false)
+ await perform(frame)
+ assert.ok((await perform(op)).ok)
+ assert.equal((await perform(op)).ok,false)
+ assert.equal(actions,1)
+ image.at-=30000
+ assert.equal((await perform(frame)).error.code,'STALE_FRAME')
+ assert.equal((await visualActions({},send)(frame)).error.code,'NO_IMAGE_STORE')
+})
+test('screen tool emits a typed attachment and refuses resized frames',async()=>{
+ let tool
+ apply({tools:{register:t=>{tool=t}}})
+ const image={ok:true,width:200,height:100,frameId:'a',at:Date.now(),jpeg:'/9j/AA=='}
+ const attachment={width:200,height:100,id:'ref'}
+ const perform=visualActions({get:()=>({saveImage:async()=>attachment})},async()=>image)
+ const result=await perform({action:'screen_frame'})
+ const blocks=tool.output.render({},{action:'screen_frame',...result})
+ assert.deepEqual(blocks[1],{type:'image',attachment})
+ assert.equal(JSON.stringify(blocks).includes(image.jpeg),false)
+ attachment.width=50
+ assert.equal((await perform({action:'screen_frame'})).error.code,'FRAME_RESIZED')
+})
 
 const snap={action:'snapshot',app:'demo',windowId:'A'}
 const click={action:'click',target:'@s1:e1'}
@@ -33,6 +97,11 @@ test('resume requires a successful matching observation for each input',async()=
  await denied(click)
  await gate(snap);await gate({action:'focus',app:'demo'});await denied(click)
  assert.equal(count,2)
+})
+test('launch reports only foreground evidence as a verified window',()=>{
+ for(const [windowState,verified,outcome] of [['window',true,'verified'],['running',false,'delivered'],['unknown',false,'delivered'],['unfocused',false,'delivered']]){
+  assert.equal(measure({action:'launch',ok:true,output:{windowState,verified,delivery:'delivered_unverified'}}).outcome,outcome)
+ }
 })
 test('engine delivery, negative verification and failure reach the panel without input text',()=>{
  let tool

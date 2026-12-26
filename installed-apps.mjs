@@ -17,6 +17,17 @@ const TTL_MS = 12 * 60 * 60 * 1000
 // 磁盘索引只在文件变化时解析；解析结果在进程内复用，避免每次“打开/切到”
 // 都同步 readFileSync + JSON.parse。mtime/size 变化仍会立即失效。
 const diskCache = new Map()
+const scanning = new Map()
+
+// All Store apps use the same Windows broker. Its path is never an app identity.
+export function appKey(entry) {
+	return entry?.appId ? 'store:' + String(entry.appId).toLowerCase() : String(entry?.target || '').toLowerCase()
+}
+
+function validStore(row) {
+	return row.source === 'store' && row.launch === 'store' && typeof row.appId === 'string'
+		&& /^[A-Za-z0-9_.-]+![A-Za-z0-9_.-]+$/.test(row.appId) && row.appId.length <= 180
+}
 
 export function indexFile() {
 	return process.env.SKYDI_APP_INDEX || join(homedir(), '.dsh', 'skydive-private', 'app-index.json')
@@ -176,7 +187,8 @@ export function normalizeEntries(rows) {
 		const target = typeof row?.target === 'string' ? row.target.trim().replace(/^"(.*)"$/, '$1') : ''
 		if (!name || !target || !/\.exe$/i.test(target) || !isAbsolute(target)) continue
 		if (!isExeFile(target)) continue
-		const store = row?.source === 'store' && row?.launch === 'store' && /^[A-Za-z0-9_.!-]{1,180}$/.test(String(row?.appId || ''))
+		const store = validStore(row)
+		if (!store && (row.source === 'store' || row.launch === 'store')) continue
 		const key = normalizeName(name) + '\u0000' + (store ? 'store:' + row.appId.toLowerCase() : target.toLowerCase())
 		if (seen.has(key)) continue
 		seen.add(key)
@@ -198,6 +210,10 @@ function readIndex(file, allowStale = false) {
 		let cached = diskCache.get(file)
 		if (!cached || cached.mtimeMs !== info.mtimeMs || cached.size !== info.size) {
 			const doc = JSON.parse(readFileSync(file, 'utf8'))
+			if (!Array.isArray(doc?.entries) || !doc.entries.every(e =>
+				typeof e?.name === 'string' && e.name.trim() && typeof e.target === 'string' && isAbsolute(e.target)
+				&& /\.exe$/i.test(e.target) && (!(e.source === 'store' || e.launch === 'store' || e.appId) || validStore(e))
+			)) return null
 			cached = {doc, mtimeMs: info.mtimeMs, size: info.size}
 			diskCache.set(file, cached)
 		}
@@ -229,6 +245,16 @@ export async function loadIndex({force = false, scanner = null} = {}) {
 		const cached = readIndex(file)
 		if (cached) return cached
 	}
+	// Share concurrent cold reads/refreshes, including failures. A later request can retry.
+	const active = scanning.get(file)
+	if (active && active.scanner === scanner) return active.promise
+	const promise = scanIndex(file, scanner)
+	scanning.set(file, {scanner, promise})
+	try { return await promise }
+	finally { if (scanning.get(file)?.promise === promise) scanning.delete(file) }
+}
+
+async function scanIndex(file, scanner) {
 	let result
 	if (typeof scanner === 'function') {
 		try {
@@ -241,7 +267,7 @@ export async function loadIndex({force = false, scanner = null} = {}) {
 		const scanned = await runScanner(scanRoots())
 		result = scanned.ok ? {ok: true, entries: normalizeEntries(scanned.rows)} : scanned
 	}
-	if (!result?.ok) {
+	if (!result?.ok || !Array.isArray(result.entries)) {
 		const stale = readIndex(file, true)
 		if (stale) return {...stale, stale: true}
 		return {ok: false, error: {code: 'APP_INDEX_FAILED', message: '没能读取已安装应用列表：' + String(result?.error || '未知错误')}}
@@ -270,10 +296,10 @@ export function preferDesktopEntries(entries) {
 	const list = Array.isArray(entries) ? entries.filter(Boolean) : []
 	const desktop = list.filter(entry => entry.source === 'desktop')
 	if (!desktop.length) return list
-	const desktopTargets = new Set(desktop.map(entry => String(entry.target || '').toLowerCase()).filter(Boolean))
+	const desktopTargets = new Set(desktop.map(appKey).filter(Boolean))
 	const desktopNames = new Set(desktop.map(entry => normalizeName(entry.name)).filter(Boolean))
 	return list.filter(entry => entry.source === 'desktop'
-		|| (!desktopTargets.has(String(entry.target || '').toLowerCase()) && !desktopNames.has(normalizeName(entry.name))))
+		|| (!desktopTargets.has(appKey(entry)) && !desktopNames.has(normalizeName(entry.name))))
 }
 
 // 名称解析：归一化后与应用快捷方式名或可执行文件名完全相等才算命中；
@@ -308,12 +334,12 @@ function lookupIndex(entries) {
 		if (!name) return
 		let hits = lookup.get(name)
 		if (!hits) lookup.set(name, hits = new Map())
-		const key = String(entry.target).toLowerCase()
-		if (!hits.has(key)) hits.set(key, entry)
+		const key = appKey(entry)
+		if (!hits.has(key) || entry.source === 'desktop') hits.set(key, entry)
 	}
 	for (const entry of entries) {
 		add(normalizeName(entry.name), entry)
-		add(normalizeName(exeBase(entry.target)), entry)
+		if (entry.launch !== 'store') add(normalizeName(exeBase(entry.target)), entry)
 	}
 	lookupCache.set(entries, lookup)
 	return lookup

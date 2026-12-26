@@ -2,6 +2,7 @@
 // the instant app channel. The helper is additive: every unsupported, uncertain
 // or failed request transparently uses the original agent-desktop adapter.
 import {spawn} from 'node:child_process'
+import {desktopEnvironment} from './launch-env.mjs'
 import {existsSync} from 'node:fs'
 import {dirname, isAbsolute, join} from 'node:path'
 import {fileURLToPath} from 'node:url'
@@ -30,7 +31,10 @@ function start(){
  let instance
  try{
   const binary=fastBinary(), script=/\.[cm]?js$/i.test(binary)
-  instance=spawn(script?process.execPath:binary,script?[binary]:[],{windowsHide:true,stdio:['pipe','pipe','ignore'],env:process.env})
+  const env=desktopEnvironment()
+  // Only an internal JS test helper needs Electron in Node mode.
+  if(script&&process.versions.electron)env.ELECTRON_RUN_AS_NODE='1'
+  instance=spawn(script?process.execPath:binary,script?[binary]:[],{windowsHide:true,stdio:['pipe','pipe','ignore'],env})
  }catch{return null}
  worker=instance
  const c=instance

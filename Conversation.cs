@@ -42,6 +42,7 @@ partial class PanelApp {
   };
  }
  void TakeOver(){
+  if(Sharing)EndScreen();
   ExpandTask();
   ClearFlow();
   if(Guiding&&action=="guide"&&key!=""){

@@ -11,7 +11,7 @@ const load=f=>import(pathToFileURL(join(base,f)))
 const ad=await load('fast-desktop.mjs')
 const ai=await load('app-ai.mjs')
 const tmp=mkdtempSync(join(tmpdir(),'sky-launch-'))
-const names=['Silent','Exit','ViaLauncher','Actual','Untitled','Late','CrashLauncher','CrashReporter','Tray','Minimized','Headless']
+const names=['Silent','Exit','ViaLauncher','Actual','Untitled','Late','CrashLauncher','CrashReporter','Tray','Minimized','ColdStart','Headless']
 const exe=n=>join(tmp,n+'.exe')
 const stats=items=>{
  const sorted=items.slice().sort((a,b)=>a-b)
@@ -39,14 +39,14 @@ try{
  await sleep(1800)
  const api={listApps:ad.fastListApps,probe:ad.probeLaunch}
  const activate=process.argv.includes('--activate')
- for(const name of ai.verifyLaunch?['Silent','ViaLauncher','Untitled','Late','Exit','CrashLauncher',...(activate?['Tray','Minimized','Headless']:[])]:['Silent']){
+ for(const name of ai.verifyLaunch?['Silent','ViaLauncher','Untitled','Late','Exit','CrashLauncher',...(activate?['Tray','Minimized','ColdStart','Headless']:[])]:['Silent']){
   const target=exe(name),start=performance.now()
   const opened=await ad.fastLaunch(target)
   assert.ok(opened.ok)
   const verdict=ai.verifyLaunch ? await ai.verifyLaunch({target},api,{opened,activate:activate&&name!=='Silent'}) : await ai.verifyRunning({target},api)
   console.log(name,verdict,Math.round(performance.now()-start)+'ms')
   if(ai.verifyLaunch){
-   if(activate&&['ViaLauncher','Untitled','Late','Tray','Minimized'].includes(name)){
+   if(activate&&['ViaLauncher','Untitled','Late','Tray','Minimized','ColdStart'].includes(name)){
     assert.equal(verdict.state,'window',name)
     assert.equal(verdict.foreground,true,name)
     const check=await ad.probeLaunch(target,{...opened.data,full:true})

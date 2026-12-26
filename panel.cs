@@ -43,7 +43,7 @@ partial class PanelApp {
   if(escapeHook==IntPtr.Zero)UI<Button>("Take").ToolTip="双击 Esc 不可用 · 请点击接管";
  }
  IntPtr OnKeyboard(int code,IntPtr message,IntPtr data){
-  if(code==0&&mouseMode!=null&&mouseMode.IsChecked&&Marshal.ReadInt32(data)!=0x1b&&
+  if(code==0&&mouseMode!=null&&(mouseMode.IsChecked||Sharing)&&Marshal.ReadInt32(data)!=0x1b&&
      (Marshal.ReadInt32(data,8)&0x90)==0&&(!w.IsActive||autoWaiting))PhysicalInput("key");
   // KBDLLHOOKSTRUCT: vkCode, scanCode, flags, time. Never consume input.
   if(code==0&&watchEscape&&Marshal.ReadInt32(data)==0x1b){
@@ -141,13 +141,14 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
   if(had){if(oneQuestion)StopLive();else ResetUtterance();}
   UI<TextBlock>("VoiceHint").Visibility=Visibility.Collapsed;Layout();input.Focus();}
  void Layout(){
-  WatchMouse(!closing&&!Guiding&&mouseMode!=null&&mouseMode.IsChecked&&(Pending()||autoWaiting)&&token=="");
+  WatchMouse(!closing&&!Guiding&&mouseMode!=null&&(mouseMode.IsChecked||Sharing)&&(Pending()||autoWaiting)&&token=="");
   WatchEscape(!closing&&(paused||Pending()||token!=""||live||continuous||speaker!=null));
+  ScreenLayout();
   bool welcomeOn=welcome!=null&&welcome.Visibility==Visibility.Visible;
   bool asking=token!=""&&!welcomeOn;
   UI<StackPanel>("Ask").Visibility=asking?Visibility.Visible:Visibility.Collapsed;
   UI<Grid>("Strip").Visibility=(asking||welcomeOn||compactTask)?Visibility.Collapsed:Visibility.Visible;
-  double width=(historyOpen||compactTask||voiceQueue.Count>0||paused||localActive||busy||continuous||speaker!=null||welcomeOn||asking||input.Text.Length>11||(!hideDetails&&reply.Text.Length>0))?386:272;if(w.Width!=width){var work=SystemParameters.WorkArea;w.Left=Math.Max(work.Left,Math.Min(work.Right-width,w.Left+(w.Width-width)/2));w.Width=width;}bool detail=compactTask||asking||paused||continuous||Pending()||speaker!=null||busy||listening||!(status.Text.StartsWith("就绪")||status.Text.StartsWith("新会话")||status.Text.StartsWith("本轮结束")||status.Text=="");
+  double width=Sharing?456:(historyOpen||compactTask||voiceQueue.Count>0||paused||localActive||busy||continuous||speaker!=null||welcomeOn||asking||input.Text.Length>11||(!hideDetails&&reply.Text.Length>0))?386:272;if(w.Width!=width){var work=SystemParameters.WorkArea;w.Left=Math.Max(work.Left,Math.Min(work.Right-width,w.Left+(w.Width-width)/2));w.Width=width;}bool detail=compactTask||asking||paused||continuous||Pending()||speaker!=null||busy||listening||!(status.Text.StartsWith("就绪")||status.Text.StartsWith("新会话")||status.Text.StartsWith("本轮结束")||status.Text=="");
   UI<Grid>("Bar").Visibility=(detail&&!welcomeOn)?Visibility.Visible:Visibility.Collapsed;
   var take=UI<Button>("Take");
   UI<Button>("ContinueTask").Visibility=paused?Visibility.Visible:Visibility.Collapsed;
@@ -186,12 +187,14 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
    revealEvent=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,@"Local\DSHSkydiveReveal");
    System.Threading.ThreadPool.RegisterWaitForSingleObject(revealEvent,(x,t)=>w.Dispatcher.BeginInvoke(new Action(Reveal)),null,-1,false);
  }
-  void HidePanel(){ExpandTask();CloseRing();if(Guiding&&Pending())TakeOver();w.Hide();}
+  void HidePanel(){if(Sharing)StopScreen();ExpandTask();CloseRing();if(Guiding&&Pending())TakeOver();w.Hide();}
  void QuitPanel(){
    if((input.Text.Length>0||Dictating())&&MessageBox.Show(w,"退出会丢弃未发送的输入。确定退出电脑助手吗？","电脑助手",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)return;
    w.Close();
  }
    void Receive(object m){
+    if(S(m,"kind")=="screen-request"){ScreenRequest(m);return;}
+    if(S(m,"kind")=="screen-cancel"){DropFrame();return;}
     if(S(m,"kind")=="transcribed"){Transcribed(m);return;}
     if(S(m,"kind")=="chat"){ChatReply(m);return;}
     if(S(m,"kind")=="guided"){Guided(m);return;}
@@ -235,6 +238,8 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
     revision=rev;
    }
    ReadHistory(m);
+   if(Sharing&&next!=sid)EndScreen();
+   if(runId!=S(m,"runId")){issued=null;pressed=null;}
    PhaseFrom(m);
    if(next!=sid){if(live)ResetUtterance();icons.Clear();previous="";Show("");sid=next;}
    target=S(m,"title")+"  ·  "+S(m,"model");
@@ -328,7 +333,7 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
    if(r!=null){try{r.RecognizeAsyncCancel();}catch(InvalidOperationException){}finally{r.Dispose();}}
  }
  void OnCmd(string t,float score,DateTime start){
-   if(t=="停止"||t=="停下"||t=="接管"){if(Pending()||speaker!=null)TakeOver();return;}
+   if(t=="停止"||t=="停下"||t=="接管"){if(Sharing||Pending()||speaker!=null)TakeOver();return;}
    if(stopOnly)return;
    if(token!=""){
      var decision=VoicePolicy.Decide(t,score,secure,w.IsActive,start>=questionSince);
@@ -379,7 +384,7 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
   voiceMenuItem.Click+=(o,a)=>{voiceEnabled=voiceMenuItem.IsChecked;SyncVoice();};
   menu.Items.Add(voiceMenuItem);
   SetupLocal(menu);SetupReplies();SetupFlow(menu);
-  SetupConversation(menu);SetupModes(menu);
+  SetupConversation(menu);SetupModes(menu);SetupScreen(menu);
   var about=new MenuItem{Header="关于 Skydive · 给个 star"};
   about.Click+=(o,a)=>{ShowWelcome(false);};
   menu.Items.Add(about);

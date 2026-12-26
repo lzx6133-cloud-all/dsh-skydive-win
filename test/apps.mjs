@@ -179,6 +179,35 @@ test('desktop tool exposes list_installed_apps and refuses ambiguous or unknown 
 	assert.equal(missing.error.code, 'APP_REQUIRED')
 })
 
+test('concurrent cold misses share one scan and retry after failure',async()=>{
+ remove()
+ let calls=0
+ const scanner=async()=>{calls++;throw Error('scanner unavailable')}
+ const results=await Promise.all(Array.from({length:12},()=>loadIndex({scanner})))
+ assert.ok(results.every(r=>r.error.code==='APP_INDEX_FAILED'))
+ assert.equal(calls,1)
+ await loadIndex({scanner})
+ assert.equal(calls,2)
+})
+
+test('malformed on-disk entries trigger repair, invalid Store IDs never become bare Explorer',async()=>{
+ write([null])
+ const repaired=await loadIndex({scanner:async()=>({ok:true,rows:[{name:'Node',target:process.execPath}]})})
+ assert.equal(repaired.entries[0].name,'Node')
+ assert.deepEqual(normalizeEntries([{name:'Invalid',target:process.execPath,source:'store',launch:'store',appId:'bad name'}]),[])
+})
+
+test('Store identity uses appId, not Explorer path or entry order',async()=>{
+ const a={name:'Example',source:'store',launch:'store',target:'C:\\Windows\\explorer.exe',appId:'Example.One!App'}
+ const b={...a,appId:'Example.Two!App'}
+ write([a,b])
+ assert.equal((await resolveInstalled('Example')).reason,'ambiguous')
+ assert.equal((await resolveInstalled('explorer')).reason,'not_found')
+ assert.equal(rankApplications([a,b],'Example').length,2)
+ assert.equal(rankApplications([a,b],'helper',{helper:{target:a.target,appId:a.appId}})[0].entry,a)
+ assert.deepEqual(rankApplications([a,b],'explorer'),[])
+})
+
 test('real Windows scan lists the apps a user can actually see on the Start Menu', async (t) => {
 	if (process.platform !== 'win32') return t.skip('windows only')
 	remove()

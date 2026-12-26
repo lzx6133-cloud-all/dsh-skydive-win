@@ -32,7 +32,7 @@ partial class PanelApp {
   SetupControl(menu);
   menu.Opened+=(o,e)=>{
    bool idle=!paused&&!WantsStream&&!Pending()&&key==""&&token==""&&!Dictating()&&!continuous;
-   guideMenu.IsEnabled=noteMenu.IsEnabled=idle;
+   guideMenu.IsEnabled=noteMenu.IsEnabled=idle&&!Sharing;
    if(!idle)return;
    guideMenu.Items.Clear();noteMenu.Items.Clear();
    var off=new MenuItem{Header="退出引导 · 恢复自动操作",IsEnabled=Guiding};
@@ -269,7 +269,7 @@ partial class PanelApp {
  void ScreenChanged(object sender,EventArgs args){
   w.Dispatcher.BeginInvoke(DispatcherPriority.Send,new Action(()=>{
    if(closing)return;
-   CloseRing();CancelQuiet();
+   DropFrame();CloseRing();CancelQuiet();
    if(busy&&token=="")PauseTask("display");else if(!Guiding&&key!=""&&action=="send")TakeOver();
   }));
  }
@@ -284,7 +284,7 @@ partial class PanelApp {
   if(next!=runId){pauseSent="";CancelQuiet();}
   runId=next;phase=S(m,"phase");paused=phase=="paused";
   if(!paused){if(!true.Equals(Get(m,"busy"))||phase=="approval"||phase=="question")pauseSent="";CancelQuiet();return;}
-  if(pauseSent==runId&&true.Equals(Get(m,"autoAllowed"))&&autoMode!=null&&autoMode.IsChecked&&mouseMode.IsChecked&&w.IsVisible&&!w.IsActive&&quietWindow==GetForegroundWindow()){
+  if(!Sharing&&pauseSent==runId&&true.Equals(Get(m,"autoAllowed"))&&autoMode!=null&&autoMode.IsChecked&&mouseMode.IsChecked&&w.IsVisible&&!w.IsActive&&quietWindow==GetForegroundWindow()){
    autoWaiting=true;quiet.Restart();quietTimer.Start();
   }
   pauseSent="";
@@ -292,7 +292,7 @@ partial class PanelApp {
  void PauseTask(string reason){
   if(!busy||token!=""||Guiding||runId==""||pauseSent==runId)return;
   if(live)ResetUtterance();
-  pauseSent=runId;quietWindow=reason=="move"?GetForegroundWindow():IntPtr.Zero;
+  DropFrame();pauseSent=runId;quietWindow=reason=="move"?GetForegroundWindow():IntPtr.Zero;
   try{output.WriteLine(json.Serialize(new{kind="pause",sid,runId,reason}));State("正在暂停…");}
   catch(IOException){pauseSent="";State("连接中断 · 请检查操作状态");}
  }
@@ -313,7 +313,7 @@ partial class PanelApp {
   if(!busy&&key!=""&&action=="send"){
    string ticket=key;
    w.Dispatcher.BeginInvoke(DispatcherPriority.Send,new Action(()=>{
-    if(!closing&&key==ticket&&mouseMode.IsChecked)TakeOver();
+    if(!closing&&key==ticket&&(mouseMode.IsChecked||Sharing))TakeOver();
    }));
    return;
   }
@@ -321,7 +321,7 @@ partial class PanelApp {
   mousePending=true;var id=runId;
   w.Dispatcher.BeginInvoke(DispatcherPriority.Send,new Action(()=>{
    mousePending=false;
-   if(!closing&&id==runId&&mouseMode.IsChecked&&token=="")PauseTask(reason);
+   if(!closing&&id==runId&&(mouseMode.IsChecked||Sharing)&&token=="")PauseTask(reason);
   }));
  }
 }

@@ -88,7 +88,7 @@ partial class PanelApp {
   // Enter while waiting for an ACK must never invoke the stop button.
   if(Pending()||key!=""||token!=""||input.Text.Trim()=="")return;
   Request("send");
-  if(compact&&key!=""&&action=="send"){
+  if(compact&&!Sharing&&key!=""&&action=="send"){
    compactTask=true;Layout();
   }
  }

@@ -4,7 +4,8 @@ import {createHash, randomUUID} from 'node:crypto'
 import {existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync} from 'node:fs'
 import {dirname, basename, join} from 'node:path'
 import {homedir} from 'node:os'
-import {preferDesktopEntries} from './installed-apps.mjs'
+import {appKey,preferDesktopEntries} from './installed-apps.mjs'
+import distance from './vendor/js-levenshtein.cjs'
 
 const MAX_CANDIDATES = 16
 export const CATEGORY_WORDS = {
@@ -68,7 +69,7 @@ export function rememberApplication(phrase,entry,user=userKey()){
  if(!phrase||!entry?.target)return false
  const doc=mutableDoc();const table=doc.users[user]||(doc.users[user]={});const key=phraseKey(phrase)
  if(!key||key.length>80||Object.keys(table).length>=200&&!table[key])return false
- const old=table[key];table[key]={id:entry.id||applicationId(entry.target),target:entry.target,name:entry.name,count:(old?.count||0)+1,at:Date.now()}
+ const old=table[key];table[key]={id:entry.id||applicationId(appKey(entry)),target:entry.target,appId:entry.appId,name:entry.name,count:(old?.count||0)+1,at:Date.now()}
  return writeMemory(doc)
 }
 export function forgetApplication(phrase,user=userKey()){const current=readMemory();if(!current?.users?.[user])return false;const key=phraseKey(phrase);if(!(key in current.users[user]))return false;const doc=JSON.parse(JSON.stringify(current));delete doc.users[user][key];return writeMemory(doc)}
@@ -80,15 +81,16 @@ const derived=new WeakMap()
 function derive(entry){
  let info=derived.get(entry)
  if(info)return info
- const text=[entry.name,entry.productName,entry.description,basename(entry.target||'')].filter(Boolean).join(' ')
- const names=[entry.name,entry.productName,entry.description,basename(entry.target||''),...(entry.aliases||[])].filter(Boolean).map(clean)
+ const exe=entry.launch==='store'?'':String(entry.target||'').split(/[\\/]/).pop()
+ const text=[entry.name,entry.productName,entry.description,exe].filter(Boolean).join(' ')
+ const names=[entry.name,entry.productName,entry.description,exe,...(entry.aliases||[])].filter(Boolean).map(clean)
  const words=[...new Set(names.filter(s=>s.length>=2))]
  const short=[...new Set([entry.name,entry.productName].filter(Boolean).map(value=>{
   const parts=String(value).split(/[\s\-_·()（）]+/).filter(w=>/^[A-Za-z]/.test(w))
   return parts.length>1?clean(parts.map(w=>w[0]).join('')):''
  }).filter(Boolean))]
  const traits=[entry.name,entry.productName,entry.description,entry.publisher].filter(Boolean).map(x=>String(x))
- info={docs:words,acronyms:short,categories:Object.keys(CATEGORY_WORDS).filter(key=>CATEGORY_WORDS[key].test(text)),aliasText:[entry.name,entry.productName,basename(entry.target||'')].filter(Boolean).join(' '),traits}
+ info={docs:words,acronyms:short,categories:Object.keys(CATEGORY_WORDS).filter(key=>CATEGORY_WORDS[key].test(text)),aliasText:[entry.name,entry.productName,exe].filter(Boolean).join(' '),traits}
  derived.set(entry,info)
  return info
 }
@@ -103,21 +105,49 @@ function overlap(q,doc){
 }
 /** 纯函数评分：不调用模型、不执行任何程序。 */
 const rankedCache=new WeakMap()
+// Index snapshots are replaced wholesale on refresh. Never key this cache by
+// preferDesktopEntries()'s freshly allocated array.
+function snapshot(source){
+ const cached=rankedCache.get(source)
+ if(cached&&cached.size===source.length)return cached
+ const list=preferDesktopEntries(source).filter(e=>e.name&&/\.exe$/i.test(e.target))
+ const names=new Map(),targets=new Map()
+ for(const e of list){
+  const key=appKey(e),name=clean(e.name)
+  if(!names.has(name))names.set(name,new Map())
+  names.get(name).set(key,e)
+  if(!targets.has(key))targets.set(key,e)
+ }
+ const state={list,names,targets,size:source.length,queries:new Map()}
+ rankedCache.set(source,state)
+ return state
+}
+export function indexedApplication(entries,saved){
+ return snapshot(entries).targets.get(appKey(saved))
+}
+// A choice between identical names must retain its specific path/AppID.
+export function launchEntry(entries,entry){
+ return snapshot(entries).names.get(clean(entry.name))?.size>1?{...entry,directOnly:true}:entry
+}
 export function rankApplications(entries,query,memory={}){
  const source=Array.isArray(entries)?entries:[]
- const list=preferDesktopEntries(source)
- const q=clean(query);if(!q||q.length>80)return []
- const memoryTarget=memory?.[q]?.target
- const cached=rankedCache.get(list)
- if(cached&&cached.q===q&&cached.memoryTarget===memoryTarget&&cached.size===source.length)return cached.result.slice()
+ const q=clean(query);if(!q||q.length>80||GENERIC.test(q))return []
+ const {list,names,targets,queries}=snapshot(source)
+ const remembered=targets.get(appKey(memory?.[q]))
+ if(remembered)return [{entry:remembered,score:5.5,reason:'memory',matched:[]}]
+ const exact=names.get(q)
+ if(exact&&!DEFAULT_WORDS.has(q))return [...exact.values()].map(entry=>({entry,score:5,reason:'exact',matched:[q]}))
+ const cached=queries.get(q)
+ if(cached)return cached.slice()
+ const alias=KNOWN_ALIASES.get(q)
+ const categories=Object.keys(CATEGORY_WORDS).filter(k=>CATEGORY_WORDS[k].test(q))
+ const tokens=['绿色','聊天','听歌','音乐','写代码','编程','办公','视频','剪辑'].filter(t=>q.includes(t))
  const hits=new Map()
  for(const entry of list){
-  if(!entry?.target||!/\.exe$/i.test(entry.target))continue
-  const target=String(entry.target),info=derive(entry);let score=0,reason='fuzzy',matched=null
-  if(memoryTarget===target){score=5.5;reason='memory'}
-  const alias=KNOWN_ALIASES.get(q);if(alias&&score<4.6&&alias.test(info.aliasText)){score=4.6;reason='alias'}
+  const target=appKey(entry),info=derive(entry);let score=0,reason='fuzzy',matched=null
+  if(alias&&alias.test(info.aliasText)){score=4.6;reason='alias'}
   for(const d of info.docs){
-   const value=overlap(q,d);if(value>0&&value>score){score=value;reason=reason==='memory'?'memory':value===4?'exact':'fuzzy';(matched||(matched=[])).push(d)}
+   const value=overlap(q,d);if(value>score){score=value;reason=value===4?'exact':'fuzzy';(matched||(matched=[])).push(d)}
   }
   for(const a of info.acronyms)if(q===a&&score<3.6){score=3.6;reason='acronym'}
   const cats=info.categories
@@ -125,31 +155,45 @@ export function rankApplications(entries,query,memory={}){
    if(entry.defaultBrowser){score=4;reason='default-browser'}
    else if(cats.includes('browser')&&score===0)score=.7
   }else{
-   for(const key of cats)if(CATEGORY_WORDS[key].test(query))score=Math.max(score,1.4)
+   for(const key of cats)if(categories.includes(key))score=Math.max(score,1.4)
   }
   // 用户描述中的明确特征（例如“绿色的聊天软件”）只用于筛选候选，不直接启动。
-  for(const token of ['绿色','聊天','听歌','音乐','写代码','编程','办公','视频','剪辑']){
-   if(query.includes(token)&&info.traits.some(x=>x.includes(token)))score+=.5
+  for(const token of tokens){
+   if(info.traits.some(x=>x.includes(token)))score+=.5
   }
-  if(GENERIC.test(q))score=0
-  if(score>0)hits.set(target,{entry,score,reason,matched:matched||[]})
+  if(score>(hits.get(target)?.score||0))hits.set(target,{entry,score,reason,matched:matched||[]})
  }
- // 同一可执行文件的不同快捷方式合并；保留元数据最丰富的一条。
+ // Suggest spelling repairs only when no strong local match exists.
+ // Short codes and version numbers are deliberately excluded.
+ if(q.length>=4&&q.length<=32&&!/\d/.test(q)&&![...hits.values()].some(h=>h.score>=2.2)){
+  const limit=q.length>=8?2:1
+  for(const entry of list){
+   const key=appKey(entry)
+   for(const d of derive(entry).docs){
+    if(d.length<4||Math.abs(d.length-q.length)>limit||/\d/.test(d))continue
+    const edits=distance(q,d)
+    if(edits>limit)continue
+    const score=2.2-edits/q.length
+    if(score>(hits.get(key)?.score||0))hits.set(key,{entry,score,reason:'spelling',matched:[d]})
+   }
+  }
+ }
+ // 同一应用的不同快捷方式合并，保留得分最高的一条。
  const result=[...hits.values()].sort((a,b)=>b.score-a.score||a.entry.name.localeCompare(b.entry.name,'zh-CN'))
- if(source.length)rankedCache.set(source,{q,memoryTarget,size:source.length,result})
+ if(queries.size>=64)queries.delete(queries.keys().next().value)
+ queries.set(q,result)
  return result.slice()
 }
 export function matchApplications(ranked){
  if(!ranked.length)return {status:'unknown',candidates:[]}
  const best=ranked[0],second=ranked[1]
- // 只有完整名称、已学习的精确记忆、默认关联或强前缀才自动启动；近似名称一律先消歧。
+ // 近似名称和同名多目标要先消歧。
  if(['memory','exact','alias','acronym','default-browser'].includes(best.reason)&&(!second||best.score-second.score>=.45))return {status:'matched',entry:best.entry,reason:best.reason}
- if(best.reason==='fuzzy'&&best.score>=4.5&&(!second||best.score-second.score>=.4))return {status:'matched',entry:best.entry,reason:best.reason}
  return {status:'ambiguous',candidates:ranked.slice(0,MAX_CANDIDATES)}
 }
 export function resolveMemory(phrase,entries,user=userKey()){
   const key=phraseKey(phrase),saved=memoryFor(user)[key];if(!saved)return null
- const entry=(entries||[]).find(e=>e.target.toLowerCase()===String(saved.target).toLowerCase())
+ const entry=indexedApplication(entries||[],saved)
  if(!entry||!existsSync(entry.target)){forgetApplication(phrase,user);return null}
  return entry
 }
@@ -179,14 +223,18 @@ export async function chooseApplication(llm,route,candidates,text,signal){
 // A read-only probe can stop at a stable PID. For an explicit open request,
 // wait for a usable window and confirm the foreground before claiming success.
 const VERIFY_WAITS=[5,8,12,16,24,32,48,64,96,128,160,200,250,300,350,400,450,500]
-export async function verifyLaunch(entry,api,{opened,signal,activate=false,attempts=32,interval=null,now=()=>performance.now(),wait=sleep}={}){
+export async function verifyLaunch(entry,api,{opened,signal,activate=false,attempts=96,interval=null,now=()=>performance.now(),wait=sleep}={}){
  const target=String(entry.target||'')
  const exe=basename(target).replace(/\.exe$/i,'').toLowerCase()
  if(!exe||entry.launch==='store')return {state:'unknown'}
  const launcher=/(?:launcher|bootstrap|starter|loader|updater|start)$/i.test(exe)
  const {pid,instance}=opened?.data||{}
  const start=now()
- let budget=launcher?5500:1800,focusAttempts=0,lastFocus=-Infinity
+ // A stable process earns a sliding window to finish booting. Keep short
+ // deadlines for failed dispatches, and never reset the overall deadline.
+ const limit=18000
+ const initial=launcher||(!pid&&activate)?5500:1800
+ let budget=initial,focusAttempts=0,lastFocus=-Infinity
  let lastScan=-Infinity,aliveSince=0,observedPid=null
  let native=typeof api.probe==='function'
  const aborted=()=>signal?.aborted||api.cancelled?.()
@@ -206,26 +254,32 @@ export async function verifyLaunch(entry,api,{opened,signal,activate=false,attem
     if(!activate||evidence.foreground)return evidence
     if(bring){focusAttempts++;lastFocus=elapsed}
     if(focusAttempts>=3||now()-start>=budget||i+1===attempts)return {...evidence,state:'unfocused'}
-   }else if(evidence.state==='running'){
+   }else if(evidence.state==='running'&&Number.isInteger(evidence.pid)&&evidence.pid>0){
     if(observedPid!==evidence.pid){observedPid=evidence.pid;aliveSince=elapsed}
-    if(!launcher&&elapsed-aliveSince>=450){
-     if(!activate)return evidence
-     budget=5500
-     if(now()-start>=budget||i+1===attempts)return evidence
+    if(elapsed-aliveSince>=450){
+     if(!activate&&!launcher)return evidence
+     if(activate)budget=Math.min(limit,Math.max(budget,elapsed+2200))
+     if(!launcher&&(now()-start>=budget||i+1===attempts))return evidence
     }
-   }else if(full||observedPid===pid)observedPid=null
+   }else if(full||observedPid===pid){
+    if(observedPid!==null&&budget>initial)budget=Math.min(budget,elapsed+1200)
+    observedPid=null
+   }
   }
   if(!native){
+   if(activate)budget=Math.max(budget,12000)
+   if(entry.directOnly||typeof api.listApps!=='function')return {state:'unknown'}
    // Older/disabled helpers: never use the explorer Store broker as proof.
    try{
     const listed=await api.listApps(null,{signal,timeoutMs:900})
     if(aborted())return {state:'cancelled'}
     const apps=listed?.ok&&Array.isArray(listed.data?.apps)?listed.data.apps:[]
-    const found=apps.find(a=>{
+    const matches=apps.filter(a=>{
      const app=String(a?.name||'').replace(/\.exe$/i,'').toLowerCase()
      return (!launcher&&app===exe)||(/launcher$/i.test(exe)&&app===exe.replace(/launcher$/i,''))
     })
-    if(found){
+    if(matches.length===1){
+     const found=matches[0]
      if(activate&&api.focus){
       const shown=await api.focus(found.name,{headed:true,signal})
       if(aborted())return {state:'cancelled'}
@@ -238,7 +292,7 @@ export async function verifyLaunch(entry,api,{opened,signal,activate=false,attem
   // Give launchers time to hand off. Never claim that a surviving launcher
   // is its destination. A vanished normal process may be a single-instance stub.
   if(now()-start>=budget||i+1===attempts)break
-  const delay=interval??(native?VERIFY_WAITS[Math.min(i,VERIFY_WAITS.length-1)]:200)
+  const delay=interval??(native?VERIFY_WAITS[Math.min(i,VERIFY_WAITS.length-1)]:Math.min(650,200+elapsed*.1))
   await wait(Math.max(0,Math.min(delay,budget-(now()-start))),signal)
  }
  return {state:aborted()?'cancelled':'unknown'}

@@ -6,6 +6,7 @@ import {join, dirname} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {warmFastDesktop, fastListApps, fastFocus, fastLaunch, fastStartSearch, stopFastDesktop} from '../fast-desktop.mjs'
 import {apply} from '../desktop-tool.mjs'
+import {desktopEnvironment} from '../launch-env.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const directory = mkdtempSync(join(tmpdir(), 'skydive-fast-'))
@@ -22,6 +23,12 @@ test.beforeEach(() => writeFileSync(log, ''))
 test.after(() => {
 	process.env = previous
 	rmSync(directory, {recursive: true, force: true})
+})
+
+test('GUI environment drops runtime overrides regardless of case without changing SDK or ordinary user settings',()=>{
+ const input={Electron_run_as_NODE:'1',ELECTRON_NO_ASAR:'1',NODE_OPTIONS:'--inspect',node_path:'x',VSCODE_INSPECTOR_OPTIONS:'x',Path:'a',APPDATA:'b',USERPROFILE:'c',LANG:'zh_CN'}
+ assert.deepEqual(desktopEnvironment(input),{Path:'a',APPDATA:'b',USERPROFILE:'c',LANG:'zh_CN'})
+ assert.equal(input.Electron_run_as_NODE,'1')
 })
 
 test('startup warms both ping and visible-window enumeration', async () => {

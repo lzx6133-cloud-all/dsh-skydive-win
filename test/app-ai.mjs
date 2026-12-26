@@ -16,6 +16,16 @@ test('应用评分：完整名、别名、缩写、默认浏览器',()=>{
  assert.equal(matchApplications(rankApplications([{name:'Visual Studio Code',target:'C:\\Apps\\Code.exe',description:'Visual Studio Code'}],'VSCode')).entry.name,'Visual Studio Code')
  assert.equal(matchApplications(rankApplications(rows,'默认浏览器')).entry.name,'Microsoft Edge')
 })
+test('Chinese spelling suggestions require confirmation, never infer numeric names or short codes',()=>{
+ const data=[{name:'腾讯会议',target:'C:\\Apps\\Meeting.exe'}]
+ const result=rankApplications(data,'腾讯会义')
+ assert.equal(result[0].reason,'spelling')
+ assert.equal(matchApplications(result).status,'ambiguous')
+ assert.equal(rankApplications(data,'腾讯会1').length,0)
+ assert.equal(rankApplications(data,'腾迅').length,0)
+ assert.equal(matchApplications(rankApplications(data,'腾讯会义',{'腾讯会义':data[0]})).reason,'memory')
+ assert.equal(matchApplications(rankApplications(data,'腾讯会义')).status,'ambiguous')
+})
 test('相近名称不猜：多个候选留给模型/用户消歧',()=>{
  const ranked=rankApplications([...rows,{name:'Google Drive',target:'C:\\Apps\\drive.exe'}],'google')
  assert.equal(matchApplications(ranked).status,'ambiguous')
@@ -100,6 +110,33 @@ test('打开模式继续等慢窗口，出现时立即激活，不把后台 PID 
  assert.ok(result.t>=3400&&result.t<4100)
  assert.equal(result.calls[0].restoreHidden,false)
  assert.ok(result.calls.some(c=>c.t>=450&&c.restoreHidden))
+})
+test('动态等待覆盖 8.5 秒冷启动，首个可用窗口立即返回',async()=>{
+ const run=await probeScenario('GenericClient.exe',(t,q)=>t<8500?{state:'running',pid:73}:{state:'window',foreground:q.activate},{},{activate:true})
+ assert.equal(run.result.foreground,true)
+ assert.ok(run.t>=8500&&run.t<9100)
+ assert.ok(run.calls.length<40)
+})
+test('持续无窗口按上限返回，进程中途退出缩短等待，接管可打断延长段',async()=>{
+ const running={state:'running',pid:73}
+ const opts={activate:true}
+ const long=await probeScenario('Background.exe',()=>running,{},opts)
+ assert.equal(long.t,18000)
+ assert.equal(long.result.state,'running')
+ const gone=await probeScenario('Exit.exe',t=>t<3000?running:{state:'unknown'},{},opts)
+ assert.ok(gone.t>=3000&&gone.t<5000)
+ assert.equal(gone.result.state,'unknown')
+ const cancelled=await probeScenario('Cancel.exe',t=>t<7400?running:{state:'cancelled'},{},opts)
+ assert.equal(cancelled.result.state,'cancelled')
+ assert.ok(cancelled.t<8000)
+})
+test('无 PID 的搜索与无原生助手的降级都可以等待迟到的窗口',async()=>{
+ const run=await probeScenario('Slow.exe',(t,q)=>!q.full?{state:'unknown'}:t<9400?{state:'running',pid:91}:{state:'window',foreground:true},{},{activate:true,opened:{}})
+ assert.equal(run.result.state,'window')
+ let n=0
+ const fallback=await probeScenario('Slow.exe',()=>null,{listApps:async()=>({ok:true,data:{apps:++n<16?[]:[{name:'Slow'}]}}),focus:async()=>({ok:true})},{activate:true})
+ assert.equal(fallback.result.state,'window')
+ assert.ok(fallback.t>5500)
 })
 test('系统拒绝切换时最多尝试三轮，不谎报成功',async()=>{
  const {result,calls}=await probeScenario('App.exe',()=>({state:'window',foreground:false}),{},{activate:true})

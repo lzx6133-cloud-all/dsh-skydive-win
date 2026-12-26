@@ -6,15 +6,96 @@ using System.Windows.Markup;
 
 // Exercise the real panel with an invisible window and an in-memory host.
 partial class PanelApp {
- void PumpUntil(Func<bool> done){
+ void CheckScreen(MemoryStream stream){
+  var surface=new Border{Background=System.Windows.Media.Brushes.OrangeRed};
+  var sample=new Window{Content=surface,Title="Skydive capture fixture",Width=330,Height=210,Topmost=true,ShowInTaskbar=true,Left=25,Top=60};
+  int clicks=0,rightClicks=0;surface.MouseLeftButtonUp+=(o,e)=>clicks++;surface.MouseRightButtonUp+=(o,e)=>rightClicks++;
+  w.Left=SystemParameters.WorkArea.Right-480;w.Top=32;w.ShowActivated=false;welcome.Visibility=Visibility.Collapsed;w.Show();
+  try{
+   sample.Show();sample.Activate();
+   var h=new System.Windows.Interop.WindowInteropHelper(sample).Handle;
+   uint pid;GetWindowThreadProcessId(h,out pid);
+   BeginScreen(h,pid,"Screen test");
+   PumpUntil(()=>latest!=null&&frameCount>=2);
+   var first=latest;
+   int x=first.width/2,y=first.height/2,k=(y*first.width+x)*4;
+   if(first.raw[k+2]<230||first.raw[k]>40||Stage!=ScreenStage.Preview||stream.Length!=0)throw new Exception("private capture / color mismatch");
+   if(!first.Jpeg().StartsWith("/9j/"))throw new Exception("invalid JPEG");
+   var area=UI<Grid>("Viewport");
+   var preview=Environment.GetEnvironmentVariable("SKYDIVE_TEST_PREVIEW");
+   if(!String.IsNullOrEmpty(preview)){
+    w.UpdateLayout();
+    var bitmap=new System.Windows.Media.Imaging.RenderTargetBitmap((int)w.ActualWidth,(int)w.ActualHeight,96,96,System.Windows.Media.PixelFormats.Pbgra32);
+    bitmap.Render(w);
+    var enc=new System.Windows.Media.Imaging.PngBitmapEncoder();
+    enc.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmap));
+    using(var dest=File.Create(preview))enc.Save(dest);
+   }
+   int u,v;
+   if(!Project(new Point(area.ActualWidth/2,area.ActualHeight/2),out u,out v)||Math.Abs(x-u)>1||Math.Abs(y-v)>1||Project(new Point(-1,0),out u,out v))throw new Exception("projection");
+   surface.Background=System.Windows.Media.Brushes.RoyalBlue;
+   PumpUntil(()=>latest!=null&&latest.raw[k]>200);
+   if(first.Matches(latest,x,y)||Inject(first,latest,"click",x,y,x,y,0)!="STALE_FRAME")throw new Exception("changed pixels");
+   var before=latest;sample.Left+=18;sample.UpdateLayout();
+   if(Inject(before,before,"click",x,y,x,y,0)!="WINDOW_CHANGED")throw new Exception("window moved");
+   PumpUntil(()=>latest!=null&&!SameRect(latest.rect,before.rect));
+   SetGrant(Guid.NewGuid().ToString("N"));busy=true;phase="running";runId="test-live";Layout();
+   Action<string,string> request=(cmd,id)=>Receive(new System.Collections.Generic.Dictionary<string,object>{
+    {"kind","screen-request"},{"id","one"},{"sid",sid},{"runId",runId},{"grant",grant},{"deadline",Millis()+3000},
+    {"args",new System.Collections.Generic.Dictionary<string,object>{{"action",cmd},{"gesture","click"},{"frameId",id},{"x",x},{"y",y}}}});
+   request("screen_frame","");
+   if(issued==null||Stage!=ScreenStage.Acting)throw new Exception("no screen reply");
+   var proof=issued.id;
+   PhysicalInput("click");PumpUntil(()=>pauseSent!="");
+   if(issued!=null||latest!=null||Stage!=ScreenStage.Paused)throw new Exception("pause failed");
+   request("pointer",proof);
+   if(clicks!=0||!System.Text.Encoding.UTF8.GetString(stream.ToArray()).Contains("SCREEN_INACTIVE"))throw new Exception("pause leaked");
+   pauseSent="";runId="resumed";Layout();
+   PumpUntil(()=>latest!=null);
+   request("pointer",proof);
+   if(clicks!=0||!System.Text.Encoding.UTF8.GetString(stream.ToArray()).Contains("STALE_FRAME"))throw new Exception("old proof");
+   sample.Activate();SetForegroundWindow(h);
+   PumpUntil(()=>GetForegroundWindow()==h&&latest!=null);
+   int prior=clicks;
+   request("screen_frame","");proof=issued.id;
+   using(new PhysicalScope())if(GetForegroundWindow()!=h||!Hits(h,latest.X(x),latest.Y(y)))throw new Exception("fixture foreground="+(GetForegroundWindow()==h)+" on top="+Hits(h,latest.X(x),latest.Y(y)));
+   request("pointer",proof);
+   if(issued!=null||latest!=null)throw new Exception("delivery failed: "+UI<TextBlock>("ScreenStatus").Text);
+   request("screen_frame","");
+   try{PumpUntil(()=>clicks==prior+1&&latest!=null&&issued!=null);}
+   catch{Console.Error.WriteLine("delivery clicks="+clicks+" before="+prior+" fresh="+(latest!=null)+" issued="+(issued!=null)+" hint="+screenHint);throw;}
+   if(issued.id==proof)throw new Exception("post-action replay");
+   request("pointer",proof);
+   TakeOver();
+   if(clicks!=prior+1||Sharing||grant!=""||frameTimer.IsEnabled||UI<Image>("FrameView").Source!=null)throw new Exception("replay or takeover");
+   busy=paused=false;phase="idle";key="";runId="";
+   BeginScreen(h,pid,"Screen test");
+   UI<Button>("ScreenManual").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+   PumpUntil(()=>latest!=null&&Stage==ScreenStage.Manual);
+   sample.Activate();SetForegroundWindow(h);
+   PumpUntil(()=>GetForegroundWindow()==h&&latest!=null);
+   var cover=new Window{Content=new Border{Background=System.Windows.Media.Brushes.White},Width=120,Height=110,Left=sample.Left+100,Top=sample.Top+50,ShowActivated=false,ShowInTaskbar=false,Topmost=true};
+   try{
+    cover.Show();cover.UpdateLayout();
+    using(new PhysicalScope())if(Hits(h,latest.X(x),latest.Y(y)))throw new Exception("fixture cover missing");
+    if(Inject(latest,latest,"move",x,y,x,y,0)!="OCCLUDED")throw new Exception("occluded move");
+   }finally{cover.Close();}
+   ManualInput(latest,"right_click",x,y,x,y,0);
+   PumpUntil(()=>rightClicks==1&&latest!=null);
+   w.Hide();
+   if(Sharing||latest!=null||frameTimer.IsEnabled)throw new Exception("hidden capture");
+   Console.WriteLine("LIVE screen OK: private preview, RGB changes, JPEG, projection, moved window, pause/resume, one real click, immediate refresh, replay denied, takeover, occlusion, right click, hide");
+  }finally{EndScreen();sample.Close();w.Hide();}
+ }
+ void PumpUntil(Func<bool> done,[System.Runtime.CompilerServices.CallerLineNumber]int line=0){
   var clock=System.Diagnostics.Stopwatch.StartNew();
-  while(!done()&&clock.ElapsedMilliseconds<9000){
+  while(!done()&&clock.ElapsedMilliseconds<(Sharing?27000:9000)){
    var frame=new System.Windows.Threading.DispatcherFrame();
    w.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(()=>frame.Continue=false));
    System.Windows.Threading.Dispatcher.PushFrame(frame);
    System.Threading.Thread.Sleep(1);
   }
-  if(!done())throw new Exception("marker timeout "+status.Text);
+  if(!done())throw new Exception("timeout at test/stop-panel.cs line "+line+" "+Stage+" "+status.Text);
  }
  void CheckMarker(){
   var btn=new Button{Content="SkyDive test",Margin=new Thickness(24)};
@@ -293,7 +374,7 @@ partial class PanelApp {
   send=UI<Button>("Send");status=UI<TextBlock>("Status");body=UI<StackPanel>("Body");
   welcome=UI<Border>("Welcome");fresh=new MenuItem();voiceItem=new MenuItem();
   flowFile=Path.Combine(root,"voice-options.txt");info=new MenuItem();SetupTaskPanel();
-  var menu=new ContextMenu();SetupLocal(menu);SetupReplies();SetupFlow(menu);SetupConversation(menu);SetupModes(menu);
+  var menu=new ContextMenu();SetupLocal(menu);SetupReplies();SetupFlow(menu);SetupConversation(menu);SetupModes(menu);SetupScreen(menu);
   var intentCheck=new MouseIntent();
   if(intentCheck.Observe(0x201,0,0,1,1)||intentCheck.Observe(0x200,1,1,0,10)||
      intentCheck.Observe(0x200,10,2,0,100)||intentCheck.Observe(0x200,300,2,1,120)||
@@ -306,6 +387,7 @@ partial class PanelApp {
   output=new StreamWriter(stream){AutoFlush=true};
   sid="test";canTake=true;live=true;localActive=true;
   try{
+   if(Environment.GetEnvironmentVariable("SKYDIVE_TEST_SCREEN")=="1"){live=localActive=false;CheckScreen(stream);return;}
    token="approval";LiveFinal("open",1);token="";
    LiveFinal("open!",1);
    if(action!="send"||key=="")throw new Exception("ignored speech blocked retry");

@@ -59,6 +59,50 @@ test('复合指令、澄清补充不会走即时启动；同一消息只处理�
  assert.equal(calls.length,1);globalThis.__h=null
 })
 
+test('a typo asks for confirmation without the model, then consumes the answer once',async()=>{
+ const ai=mockLLM(1),h=setup({llm:ai.llm})
+ const first=await h.run('打开ChroemX')
+ assert.equal(first,'NEXT')
+ assert.match(await h.run('打开Chromr'),/Google Chrome/)
+ assert.equal(ai.count(),0)
+ assert.equal(h.calls.length,0)
+ assert.match(await h.run('选第一个'),/Google Chrome/)
+ assert.equal(await h.run('第一个'),'NEXT')
+ assert.equal(h.calls.filter(c=>c[0]==='launch').length,1)
+})
+
+test('different topic, compound instructions and out-of-range numbers cannot select a pending app',async()=>{
+ for(const text of ['明天是星期二','第九个','订单号1','打开微信发给张三','不选了']){
+  const h=setup()
+  await h.run('打开google')
+  assert.equal(await h.run(text),'NEXT')
+  assert.equal(await h.run('第二个'),'NEXT')
+  assert.equal(h.calls.length,0)
+ }
+})
+
+test('refresh between prompt and selection invalidates removed apps',async()=>{
+ const h=setup()
+ await h.run('打开google')
+ h.api.apps=async()=>[entries[2]]
+ assert.match(await h.run('第二个'),/列表已变更/)
+ assert.deepEqual(h.calls,[])
+})
+
+test('same name with two targets cannot be resolved by an automatic model vote',async()=>{
+ const ai=mockLLM(1),h=setup({llm:ai.llm})
+ h.api.apps=async()=>['A','B'].map(d=>({name:'Demo',source:'start-menu',target:'C:\\'+d+'\\Demo.exe'}))
+ h.api.listApps=async()=>({ok:true,data:{apps:[{name:'Demo.exe'}]}})
+ h.api.startSearch=async()=>{h.calls.push(['search']);return {ok:true}}
+ assert.match(await h.run('打开Demo'),/多个可能/)
+ assert.equal(ai.count(),0)
+ assert.equal(h.calls.length,0)
+ await h.run('第二个')
+ assert.deepEqual(h.calls.map(c=>c.slice(0,2)),[['launch','C:\\B\\Demo.exe']])
+ await h.run('打开Demo')
+ assert.equal(h.calls[1][1],'C:\\B\\Demo.exe')
+})
+
 test('后台运行与未确认启动分开提示，不重复发起或记忆',async()=>{
  for(const [evidence,expected] of [[{state:'running',app:'WeChat.exe'},/后台运行/],[{state:'unknown'},/暂时无法确认/],[false,/暂时无法确认/]]){
   const h=setup({llm:mockLLM(1).llm})

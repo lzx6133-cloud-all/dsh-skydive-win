@@ -154,6 +154,7 @@ partial class PanelApp {
   RouteVoice(text,score);
  }
  void LiveStop(){
+  if(Sharing){TakeOver();return;}
   if(live&&recognizer!=null)ResetUtterance();
   CancelRead();CancelAuto();
   // A send may still be waiting for model selection. Takeover cancels

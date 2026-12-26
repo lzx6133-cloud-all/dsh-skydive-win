@@ -7,6 +7,7 @@
 // 约定：任何函数都不抛异常。失败一律返回
 //   {ok:false, error:{code, message, hint?, detail?}, ...}
 import {spawn} from 'node:child_process'
+import {desktopEnvironment} from './launch-env.mjs'
 import {AsyncLocalStorage} from 'node:async_hooks'
 import {residentCall, residentStats, shutdownResident} from './mcp-resident.mjs'
 
@@ -209,7 +210,7 @@ export function run(argv, options = {}) {
 				? ['/d', '/s', '/c', `""${bin}" ${args.map(a => `"${String(a).replace(/"/g, '""')}"`).join(' ')}"`]
 				: args
 			child = spawn(file, argv, {
-				env: {...process.env, AGENT_DESKTOP_HOME: home(), ...(options.env || {})},
+				env: desktopEnvironment({...process.env, AGENT_DESKTOP_HOME: home(), ...(options.env || {})}),
 				cwd: options.cwd || undefined,
 				windowsHide: true,
 				windowsVerbatimArguments: script,
@@ -521,7 +522,7 @@ export async function launch(app, options = {}) {
 	if (options.noAttach) mcpArgs.no_attach = true
 	if (options.cwd) mcpArgs.cwd = String(options.cwd)
 	if (Array.isArray(options.args) && options.args.length) mcpArgs.args = options.args.map(String)
-	const env = Object.entries(options.env || {})
+	const env = Object.entries(desktopEnvironment(options.env || {}))
 	if (env.length) mcpArgs.env = env.map(([key, value]) => `${key}=${value}`)
 	if (Number.isFinite(options.launchTimeout)) mcpArgs.timeout = Math.round(options.launchTimeout)
 	const resident = await viaResident('desktop_launch', mcpArgs, {timeoutMs: 40000, ...options})
@@ -531,7 +532,7 @@ export async function launch(app, options = {}) {
 	if (options.noAttach) argv.push('--no-attach')
 	if (options.cwd) argv.push('--cwd', String(options.cwd))
 	for (const arg of [].concat(options.args || [])) argv.push('--arg', String(arg))
-	for (const [key, value] of Object.entries(options.env || {})) argv.push('--env', `${key}=${value}`)
+	for (const [key, value] of env) argv.push('--env', `${key}=${value}`)
 	if (Number.isFinite(options.launchTimeout)) argv.push('--timeout', String(Math.round(options.launchTimeout)))
 	if (options.headed) argv.push('--headed')
 	return run(argv, {timeoutMs: 40000, ...options})

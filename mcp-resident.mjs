@@ -1,6 +1,7 @@
 // 常驻的 agent-desktop MCP 执行服务。只负责协议与进程生命周期；动作仍由官方
 // 引擎执行，snapshot 引用、实时校验、语义投递和失败回退都不在这里绕过。
 import {spawn} from 'node:child_process'
+import {desktopEnvironment} from './launch-env.mjs'
 import {statSync} from 'node:fs'
 import {homedir} from 'node:os'
 import {join} from 'node:path'
@@ -39,7 +40,7 @@ function startServer(headed) {
 	// CLI 自己创建状态根才能拿到严格 DACL；这里不预建目录。默认落点与旧 CLI 相同。
 	const home = process.env.AGENT_DESKTOP_HOME || join(homedir(), '.dsh', 'skydive-private', 'agent-desktop')
 	const child = spawn(bin, args, {
-		env: {...process.env, AGENT_DESKTOP_HOME: home},
+		env: {...desktopEnvironment(), AGENT_DESKTOP_HOME: home},
 		windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
 	})
 	const server = {child, headed, pending: new Map(), nextId: 1, out: '', err: '', stderr: '', exited: false, ready: null}

@@ -63,6 +63,14 @@ add({
   timeout: 300000,
 })
 
+add({
+  label: 'Electron 环境隔离（原生、CLI、常驻 MCP）',
+  cmd: process.execPath,
+  args: ['test/launch-environment.mjs'],
+  files: ['test/launch-environment.mjs'],
+  skip: process.platform !== 'win32' || !existsSync(CSC) || process.env.CI === 'true' ? '需本机 Windows 桌面和 C# 编译器' : null,
+})
+
 // 2) 面板延迟回归（panel-audit 负责）
 add({
   label: 'node test/latency.mjs',

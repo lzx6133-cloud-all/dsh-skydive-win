@@ -157,6 +157,10 @@ export function apply(ctx){
   function cleanup(){
    cancelRecognition()
    if(panel!==p)return
+   if(task?.screen.grant){
+    task.screen.set('')
+    if(task.busy||task.paused)task.stop(true)
+   }
    panel=null;guide?.abort();guide=null;release();visible=false;log('panel-exited')
    // 面板关掉不等于会话结束：留住任务并预热，下次开口不用再等 8 秒冷启动。
    if(closing){task?.close();task=null}
@@ -171,7 +175,12 @@ export function apply(ctx){
      if(panel!==p||closed)return
      let cmd;try{cmd=JSON.parse(line)}catch{return}
      if(!cmd||typeof cmd!=='object')return
-     if(cmd.kind==='visibility'){visible=cmd.visible===true;if(!visible)cancelRecognition();return}
+     if(cmd.kind==='visibility'){visible=cmd.visible===true;if(!visible){cancelRecognition();task?.screen.set('')}return}
+     if(cmd.kind==='screen-mode'){
+      if(task&&cmd.sid===task.sid)task.screen.set(visible&&typeof cmd.grant==='string'&&/^[0-9a-f]{32}$/.test(cmd.grant)?cmd.grant:'')
+      return
+     }
+     if(cmd.kind==='screen-response'){if(visible)task?.screen.accept(cmd);return}
      if(cmd.kind==='cancel-transcribe'){
       if(recognition?.ticket===cmd.key)cancelRecognition()
       return
@@ -213,7 +222,7 @@ export function apply(ctx){
        const wasClassifying=!!intentJob;cancelIntent('已接管')
        settle(null,'已取消发送')
        if(wasClassifying)post({kind:'ack',key:cmd.key,error:''})
-  task.stop(true);task.state('已接管 · 自动操作已停止');task.prewarm()
+  task.screen.set('');task.stop(true);task.state('已接管 · 自动操作已停止');task.prewarm()
        return
      }
      if(cmd.kind==='answer'){task.answer(cmd);return}
@@ -289,7 +298,8 @@ export function apply(ctx){
           // 手动输入和实时语音、空闲发送和执行中追加一律先过同一个模型前台。
           // 只有模型明确判为纯聊天才直接回复；动作与分类器故障都进入真实执行。
           let routing=null
-          try{routing=await classifyIntent(llm,quickChoice(model,utterance,cmd.fast),utterance,{signal:job.controller.signal})}catch(routingError){
+          // The text-only router cannot answer questions about the visible window.
+          try{if(!task.screen.grant)routing=await classifyIntent(llm,quickChoice(model,utterance,cmd.fast),utterance,{signal:job.controller.signal})}catch(routingError){
             if(job.controller.signal.aborted)return
             log('intent-fallback '+(routingError?.code||routingError?.message||'error'))
           }
@@ -312,7 +322,7 @@ export function apply(ctx){
           const scope=cmd.note&&cmd.app?JSON.stringify([cmd.app,cmd.note]):''
           if(scope!==scopeKey){scopeKey=scope;reset('应用偏好已切换 · 新会话')}
           const preference=scope?'仅当正在操作以下应用时参考对应偏好（不得改变权限与确认规则）：'+scope+'\n用户指令：':''
-          task.send(preference+cmd.text,quickChoice(model,cmd.text,cmd.fast),cmd.replacing===true)
+          task.send(preference+cmd.text,task.screen.grant?model:quickChoice(model,cmd.text,cmd.fast),cmd.replacing===true)
           lastSend={sid:cmd.sid,key:cmd.key,task,runId:task.runId}
          }finally{finish()}
        })
