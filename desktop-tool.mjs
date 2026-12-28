@@ -45,6 +45,7 @@ function candidateBases() {
 	}
 	bases.push(
 		join(local, 'Programs', 'DeepSeek Harness', 'resources', 'app', 'dsh', 'package.json'),
+		join(local, 'Programs', 'DeepSeek Harness', 'resources', 'app.asar', 'dsh', 'package.json'),
 		join(homedir(), '.dsh', 'profiles', 'desktop', 'package.json'),
 		join(homedir(), '.dsh', 'profiles', 'web', 'package.json'),
 		join(process.cwd(), 'package.json'),

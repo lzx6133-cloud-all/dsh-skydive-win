@@ -10,7 +10,14 @@ import fs from 'node:fs'
 import assert from 'node:assert/strict'
 const root=resolve(process.argv[2]||'.')
 const mod=name=>pathToFileURL(join(root,name)).href
-const {cli,nodeEnv}=await import(mod('config.mjs'))
+const config=await import(mod('config.mjs'))
+const {nodeEnv}=config
+const layout=process.env.SKYDIVE_TEST_LAYOUT
+const executable=layout?join(process.env.LOCALAPPDATA,'Programs','DeepSeek Harness','DeepSeek Harness.exe'):process.execPath
+const cli=layout?config.cliCandidates().find(p=>p.split(/[\\/]/).includes(layout)):config.cli
+assert.ok(cli,'missing CLI for '+layout)
+if(layout)execFileSync(executable,['-e',`const p=process.argv[1];if(!require('fs').statSync(p).size)process.exit(1);require('module').createRequire(p)('js-yaml')`,cli],{env:nodeEnv,windowsHide:true,timeout:15000})
+console.log('SDK entry:',cli)
 const {DesktopTask}=await import(mod('desktop.mjs'))
 const jpeg=execFileSync('powershell.exe',['-NoProfile','-Command',
  'Add-Type -AssemblyName System.Drawing; $b=New-Object System.Drawing.Bitmap 320,200; $g=[System.Drawing.Graphics]::FromImage($b); $g.Clear([System.Drawing.Color]::RoyalBlue); $s=New-Object IO.MemoryStream; $b.Save($s,[Drawing.Imaging.ImageFormat]::Jpeg); [Convert]::ToBase64String($s.ToArray())'
@@ -45,7 +52,7 @@ fs.writeFileSync(patch,JSON.stringify([
  {id:'session-title-llm',disabled:true},{id:'session-persistence-jsonl',config:{root:join(dir,'sessions')}},
  {insert:[{id:'skydive-desktop',name:mod('desktop-tool.mjs')}]}
 ]))
-const p=spawn(process.execPath,[cli,'--profile','sdk','--patch',patch],{cwd:dir,windowsHide:true,stdio:['pipe','pipe','pipe','ipc'],env:{...nodeEnv,USERPROFILE:dir,DSH_HOME:join(dir,'.dsh'),SKYDIVE_DEMO_TOKEN:'dummy'}})
+const p=spawn(executable,[cli,'--profile','sdk','--patch',patch],{cwd:dir,windowsHide:true,stdio:['pipe','pipe','pipe','ipc'],env:{...nodeEnv,USERPROFILE:dir,DSH_HOME:join(dir,'.dsh'),SKYDIVE_DEMO_TOKEN:'dummy'}})
 let logs=''
 p.stderr.on('data',b=>{logs=(logs+b).slice(-500)})
 const task=new DesktopTask(m=>{
@@ -78,5 +85,5 @@ try{
  clearTimeout(timer)
  if(p.exitCode===null&&p.signalCode===null){p.kill();await once(p,'exit')}
  server.close()
- fs.rmSync(dir,{recursive:true,force:true})
+ fs.rmSync(dir,{recursive:true,force:true,maxRetries:6,retryDelay:200})
 }

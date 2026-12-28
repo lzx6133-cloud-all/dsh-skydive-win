@@ -1,10 +1,21 @@
 import {join} from 'node:path'
 import {homedir} from 'node:os'
-import {readFileSync,writeFileSync,mkdirSync,existsSync} from 'node:fs'
+import {readFileSync,writeFileSync,mkdirSync,statSync} from 'node:fs'
 import {createRequire} from 'node:module'
 export const home=join(homedir(),'.dsh'), work=join(home,'skydive-private')
 const local=process.env.LOCALAPPDATA||join(homedir(),'AppData','Local')
-export const cli=join(local,'Programs','DeepSeek Harness','resources','app','dsh','node_modules','@deepseek-ai','dsh','lib','bin.js')
+// Electron exposes ASAR contents through its own fs implementation. Probe
+// the actual entry point, since partial installations can contain both roots.
+const resources=[...new Set([process.resourcesPath,join(local,'Programs','DeepSeek Harness','resources')].filter(Boolean))]
+export function cliCandidates(roots=resources){
+ return roots.flatMap(root=>['app','app.asar'].map(folder=>
+  join(root,folder,'dsh','node_modules','@deepseek-ai','dsh','lib','bin.js')))
+}
+function usable(file){
+ try{const s=statSync(file);return s.isFile()&&s.size>0}catch{return false}
+}
+export function resolveCli(roots=resources){return cliCandidates(roots).find(usable)}
+export const cli=resolveCli()||cliCandidates()[0]
 // 宿主本身是 Electron：带 ELECTRON_RUN_AS_NODE=1 就会以 Node 运行，不必依赖外部 node.exe。
 export const node=process.execPath||'node'
 export const nodeEnv={...process.env,ELECTRON_RUN_AS_NODE:'1'}
@@ -15,7 +26,7 @@ function loadYaml(){
   throw Error('缺少 YAML 解析器 js-yaml，请重新安装 DeepSeek Harness。')
 }
 function readProfile(){
-  if(!existsSync(cli))throw Error('找不到 DSH 命令行（'+cli+'），请确认主程序安装位置。')
+  if(!usable(cli))throw Error('找不到 DSH 命令行，已检查 '+cliCandidates().join('、')+'。请确认主程序安装位置。')
   const yaml=loadYaml()
  const raw=readFileSync(join(profile,'cordis.patch.yml'),'utf8')
  const section=id=>{

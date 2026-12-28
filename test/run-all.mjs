@@ -95,6 +95,15 @@ add({
 // 4) 真语音包端到端识别：需要已安装目录里的 python.exe + SenseVoice 模型
 const voice = voiceRoot()
 add({
+  label: 'CLI 安装布局与中文路径语音兼容性',
+  cmd: process.execPath,
+  args: ['test/windows-paths.mjs'],
+  files: ['test/windows-paths.mjs'],
+  timeout: 240000,
+  env: voice.dir ? {SKYDIVE_VOICE:join(voice.dir,'voice')} : {},
+  note: voice.dir ? '含真实中文路径语音包' : '仅 CLI 布局',
+})
+add({
   label: '云端语音分句、降级和超时',
   cmd: voice.dir ? join(voice.dir,'voice','runtime','python.exe') : 'python',
   args: ['-B','-X','utf8','test/cloud-stream.py'],

@@ -12,6 +12,7 @@ Protocol to the panel is unchanged: ready / listening / state / partial /
 decoding / result / final / empty / error, one JSON object per line.
 """
 import ctypes
+from contextlib import contextmanager
 import json
 from itertools import count
 import os
@@ -24,9 +25,34 @@ from queue import Queue, Empty
 os.environ['HF_HUB_OFFLINE'] = '1'
 os.environ.pop('SD_ENABLE_ASIO', None)
 
-bundle = Path(os.environ.get('SKYDIVE_VOICE') or (Path(__file__).resolve().parent / 'voice'))
-if not (bundle / 'runtime' / 'python.exe').is_file():
-    sys.path.insert(0, str(Path.home() / '.dsh' / 'skydive-private' / 'asr-deps'))
+bundle = Path(os.environ.get('SKYDIVE_VOICE') or (Path(__file__).resolve().parent / 'voice')).absolute()
+# A model override says nothing about the running interpreter. Only the
+# legacy standalone CPython 3.12 installation uses the old binary wheels.
+legacy = Path.home() / '.dsh' / 'skydive-private' / 'asr-deps'
+runtime = Path(sys.executable).parent
+if (sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 12)
+        and not (runtime / 'python312._pth').exists()
+        and not (runtime / 'packages').is_dir() and legacy.is_dir()):
+    sys.path.append(str(legacy))
+
+
+_model_lock = threading.RLock()
+
+
+@contextmanager
+def model_root():
+    # Windows Python changes directory using wide characters. Give sherpa's
+    # native loaders only ASCII paths while constructing a model synchronously.
+    if os.name != 'nt' or str(bundle).isascii():
+        yield bundle
+        return
+    with _model_lock:
+        previous = os.getcwd()
+        os.chdir(bundle)
+        try:
+            yield Path('.')
+        finally:
+            os.chdir(previous)
 
 RATE = 16000
 MAX_UTTERANCE = RATE * 13
@@ -231,14 +257,15 @@ class SileroVad:
     def __init__(self):
         import sherpa_onnx
         cfg = sherpa_onnx.VadModelConfig()
-        cfg.silero_vad.model = str(bundle / 'silero_vad.onnx')
         # 0.35：实测把「停」「打开它」这类轻声短句收回来，同时不引回声误判。
         cfg.silero_vad.threshold = float(os.environ.get('SKYDIVE_VAD_THRESHOLD', '0.35'))
         cfg.silero_vad.min_silence_duration = VAD_MIN_SILENCE
         cfg.silero_vad.max_speech_duration = VAD_MAX_SPEECH
         cfg.silero_vad.min_speech_duration = VAD_MIN_SPEECH
         cfg.sample_rate = RATE
-        self.vad = sherpa_onnx.VoiceActivityDetector(cfg, buffer_size_in_seconds=30)
+        with model_root() as root:
+            cfg.silero_vad.model = str(root / 'silero_vad.onnx')
+            self.vad = sherpa_onnx.VoiceActivityDetector(cfg, buffer_size_in_seconds=30)
         from collections import deque
         self.history = deque(maxlen=1024)
         self.offset = self.previous_end = 0
@@ -412,9 +439,11 @@ class SenseBackend:
         if not model.is_file() or not tokens.is_file():
             raise RuntimeError('sensevoice model missing')
         threads = max(2, min(6, os.cpu_count() or 4))
-        self.rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
-            model=str(model), tokens=str(tokens), num_threads=threads,
-            use_itn=True, debug=False, language='zh')
+        with model_root() as root:
+            self.rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+                model=str(root / 'sensevoice' / model.name),
+                tokens=str(root / 'sensevoice' / tokens.name), num_threads=threads,
+                use_itn=True, debug=False, language='zh')
 
     def score(self, text):
         """Heuristic confidence: SenseVoice exposes no per-token probability."""

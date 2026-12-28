@@ -24,8 +24,10 @@ function findHost() {
   const exe = process.env.SKYDIVE_DSH_EXE
     || (process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness', 'DeepSeek Harness.exe') : '')
   if (exe && existsSync(exe)) {
-    const cli = join(dirname(exe), 'resources', 'app', 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
-    if (existsSync(cli)) return { cli, exe }
+    const probe = spawnSync(exe, ['-e', "import(require('url').pathToFileURL(process.argv[1]).href).then(m=>{const cli=m.resolveCli([process.argv[2]]);if(cli)console.log(cli)})",
+      join(repo,'config.mjs'),join(dirname(exe),'resources')], {windowsHide:true,encoding:'utf8',timeout:15000,env:{...process.env,ELECTRON_RUN_AS_NODE:'1'}})
+    const cli=probe.stdout?.trim()
+    if (probe.status===0 && cli) return { cli, exe }
   }
   return null
 }
