@@ -1,4 +1,6 @@
-# 本地版本 3.6.2
+# 已发布版本 3.6.2
+
+[GitHub Release v3.6.2](https://github.com/lzx6133-cloud-all/dsh-skydive-win/releases/tag/v3.6.2) 对应提交 `f554317`。[npm 3.6.2](https://www.npmjs.com/package/dsh-skydive-win/v/3.6.2) 于 2026-12-28 16:44:28（Asia/Shanghai）发布，带 SLSA provenance。公开包共 44 个文件，SHA-512 校验通过。主分支和标签 CI、发布及 DSH 兼容性检查均通过。
 
 2026-12-28。修复 [Issue #1](https://github.com/lzx6133-cloud-all/dsh-skydive-win/issues/1) 中的 CLI 布局和中文模型路径问题。插件优先探测当前宿主，其次探测默认安装位置。每处先检查 app，再检查 app.asar。原生语音库加载模型时使用相对路径，异常退出加载流程时也恢复工作目录。保留旧版独立 Python 3.12 的依赖回退。
 
