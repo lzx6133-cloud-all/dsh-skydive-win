@@ -4,6 +4,9 @@
 
 | 版本 | 时间 | 主要内容 | npm | GitHub Release |
 |---|---|---|---|---|
+| 4.0.0 | 2026-12-30 | 本地启动与 SDK 预热、应用内搜索、填写回读、重复失败拦截、共屏优化、窗口焦点修复。包含此前 3.6.3 和 3.7.0 的本机改动。 | [npm](https://www.npmjs.com/package/dsh-skydive-win/v/4.0.0) | [v4.0.0](https://github.com/lzx6133-cloud-all/dsh-skydive-win/releases/tag/v4.0.0) |
+| 3.7.0 | 2026-12-29 本机 | 可选 WGC、动态画质、局部截图、目标等待、标注与坐标核验、语音画面时间记录、可选 WebRTC | 未发布 | 未发布 |
+| 3.6.3 | 2026-12-28 本机 | 自动加速、分段计时、画面核验、共屏授权隔离、分类中纠正与取消 | 未发布 | 未发布 |
 | 3.6.2 | 2026-12-28 16:44 | 自动选择 app 或 app.asar 中的 CLI。修复中文目录下的 SenseVoice、Silero 模型加载，隔离旧版 Python 依赖。 | [已发布](https://www.npmjs.com/package/dsh-skydive-win/v/3.6.2) | [v3.6.2](https://github.com/lzx6133-cloud-all/dsh-skydive-win/releases/tag/v3.6.2) |
 | 3.6.1 | 2026-12-27 05:17 | 单窗口实时预览、模型按需取图、手动与模型坐标指针共用帧校验，接管时撤销授权。本版同时包含 3.5.5 的应用匹配优化和 3.5.6 的启动环境、慢窗口及单实例切换改进。 | 已发布 | [v3.6.1](https://github.com/lzx6133-cloud-all/dsh-skydive-win/releases/tag/v3.6.1) |
 | 3.5.6 | 2026-12-26（本地构建） | 隔离 SDK 的 Electron 运行参数。原生助手、CLI、常驻 MCP 共用外部进程环境规则。动态等待慢窗口，按路径切换已有单实例窗口，保留取消和不重复派发保护。 | 未发布 | — |

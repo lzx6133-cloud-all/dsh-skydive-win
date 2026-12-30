@@ -172,7 +172,11 @@ partial class PanelApp {
   send.IsEnabled=false;fresh.IsEnabled=false;
   State(kind=="steer"?"正在插入补充指令…":"正在发送…");
   stamp=stamp??CurrentStamp();
-  try{output.WriteLine(json.Serialize(new{kind,sid,key,runId,incremental,voiceId=stamp.id,voiceRevision=stamp.version,replaces=kind=="replace"?replaceKey:"",text,app=appName,note,fast=Fast}));}
+  bool sameScreen=grant!=""&&stamp.grant==grant&&stamp.frameAt>0&&latest!=null;
+  try{output.WriteLine(json.Serialize(new{kind,sid,key,runId,incremental,voiceId=stamp.id,voiceRevision=stamp.version,
+   voiceAgeMs=stamp.observedAt>0?Millis()-stamp.observedAt:-1,voiceFrameAgeMs=sameScreen?stamp.observedAt-stamp.frameAt:-1,
+   voiceChanged=sameScreen&&stamp.visualRevision!=visualRevision,
+   replaces=kind=="replace"?replaceKey:"",text,app=appName,note,fast=Fast,adaptive=Adaptive}));}
   catch(IOException){key="";send.IsEnabled=true;State("主程序已断开");}
  }
  // The capture worker serializes segments and retains PCM for local retry.
@@ -187,7 +191,10 @@ partial class PanelApp {
   audioKey=ticket;
   if(secure&&token!=""){ReturnAudio("",true);return;}
   if(!cloudAsr||sid==""||String.IsNullOrEmpty(wav)){ReturnAudio("");return;}
-  try{output.WriteLine(json.Serialize(new{kind="transcribe",sid,key=ticket,wav}));}
+  try{
+   if(streamEnabled&&streamAudio&&Stage==ScreenStage.Acting)output.WriteLine(json.Serialize(new{kind="screen-media",sid,grant,runId,wav}));
+   output.WriteLine(json.Serialize(new{kind="transcribe",sid,key=ticket,wav}));
+  }
   catch(IOException){ReturnAudio("");}
  }
  void ReturnAudio(string text,bool privateOnly=false){

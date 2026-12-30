@@ -84,6 +84,7 @@
   <Grid Name="Viewport" Height="226" Background="#09131F" ClipToBounds="True">
    <Image Name="FrameView" Stretch="Uniform" RenderOptions.BitmapScalingMode="LowQuality" AutomationProperties.Name="所选窗口的实时画面"/>
    <TextBlock Name="ScreenEmpty" Foreground="#D7E4F3" HorizontalAlignment="Center" VerticalAlignment="Center" Text="正在读取窗口…"/>
+   <Canvas Name="PointerTrail" IsHitTestVisible="False"/>
    <Canvas IsHitTestVisible="False">
     <Grid Name="ScreenCursor" Visibility="Collapsed" Width="24" Height="24">
      <Ellipse Fill="#6043D7F4" Stroke="White" StrokeThickness="1.3"/>

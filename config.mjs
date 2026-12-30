@@ -35,6 +35,15 @@ function readProfile(){
  }
  return {section,yaml}
 }
+// The parent path must honor the same desktop switch as the SDK.
+export function localDesktopEnabled(){
+ // Never trust a cached desktop profile after the host switches users.
+ if(join(homedir(),'.dsh')!==home)return false
+ try{
+  const cua=readProfile().section('ui-cua')
+  return cua?.disabled!==true&&cua?.config?.enabled!==false
+ }catch{return false}
+}
 export function defaultSelection(){
  const {section}=readProfile()
  const {provider,model,reasoningEffort}=section('agent-default-model')?.config||{}

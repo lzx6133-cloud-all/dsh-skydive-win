@@ -56,11 +56,19 @@ add({
 // 1b) 操控层单元测试：agent-desktop 适配器 / desktop 工具契约 / 快路径
 //     适配器或工具还没落地时，文件里对应的 test 会自己 skip，不影响这一项 PASS
 add({
-  label: 'node --test test/desktop.mjs test/control.mjs test/guard.mjs',
+  label: 'node --test desktop / control / guard / session-routing / prewarm',
   cmd: process.execPath,
-  args: ['--test', 'test/desktop.mjs','test/control.mjs','test/guard.mjs'],
-  files: ['test/desktop.mjs'],
+  args: ['--test', 'test/desktop.mjs','test/control.mjs','test/guard.mjs','test/session-routing.mjs','test/prewarm.mjs','test/vision370.mjs','test/confirmation.mjs','test/plans400.mjs','test/focus-guard.mjs'],
+  files: ['test/desktop.mjs','test/control.mjs','test/guard.mjs','test/session-routing.mjs','test/prewarm.mjs','test/vision370.mjs','test/confirmation.mjs','test/plans400.mjs','test/focus-guard.mjs'],
   timeout: 300000,
+})
+
+add({
+  label: '明确指令分类次数与分类中纠正',
+  cmd: process.execPath,
+  args: ['test/benchmark-route.mjs', '.', '--check'],
+  files: ['test/benchmark-route.mjs', 'routing.mjs'],
+  timeout: 30000,
 })
 
 add({

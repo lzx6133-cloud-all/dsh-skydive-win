@@ -9,7 +9,7 @@ import {validPoint,visualActions} from '../screen-session.mjs'
 
 test('screen relay binds the active worker, grant, run, session and request',()=>{
  const posted=[],replies=[]
- const t=new DesktopTask(m=>posted.push(m))
+ const t=new DesktopTask(m=>posted.push(m),{provider:'fixture',model:'a'})
  const child=t.child={send:m=>replies.push(m)}
  t.busy=true;t.runId='one'
  const req={op:'screen-request',args:{action:'screen_frame'},id:1}
@@ -63,6 +63,11 @@ test('screen tool emits a typed attachment and refuses resized frames',async()=>
  const attachment={width:200,height:100,id:'ref'}
  const perform=visualActions({get:()=>({saveImage:async()=>attachment})},async()=>image)
  const result=await perform({action:'screen_frame'})
+ assert.deepEqual(result,JSON.parse(JSON.stringify(result)))
+ image.visualRevision=12
+ const updated=await perform({action:'screen_frame'})
+ assert.equal(updated.output.visualRevision,12)
+ assert.deepEqual(updated,JSON.parse(JSON.stringify(updated)))
  const blocks=tool.output.render({},{action:'screen_frame',...result})
  assert.deepEqual(blocks[1],{type:'image',attachment})
  assert.equal(JSON.stringify(blocks).includes(image.jpeg),false)

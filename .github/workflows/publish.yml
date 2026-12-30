@@ -63,7 +63,9 @@ jobs:
       - name: Regression tests
         shell: pwsh
         run: |
-          node --test test/protocol.mjs test/modes.mjs test/instant.mjs test/prewarm.mjs
+          node --test test/protocol.mjs test/modes.mjs test/instant.mjs test/prewarm.mjs test/session-routing.mjs test/screen-watch.mjs test/guard.mjs test/intent-routing.mjs test/vision370.mjs test/confirmation.mjs test/plans400.mjs test/focus-guard.mjs
+          if ($LASTEXITCODE -ne 0) { throw "routing regression" }
+          node test/benchmark-route.mjs . --check
 
       - name: Check whether this version is already published
         id: exists

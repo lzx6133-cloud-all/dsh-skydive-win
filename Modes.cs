@@ -17,6 +17,8 @@ partial class PanelApp {
  IntPtr guideWindow;
  bool Guiding {get{return guideWindow!=IntPtr.Zero;}}
  bool Fast {get{return fastMode!=null&&fastMode.IsChecked;}}
+ MenuItem adaptiveMode;
+ bool Adaptive {get{return adaptiveMode==null||adaptiveMode.IsChecked;}}
  string NotesFile {get{return Path.Combine(asrHome,"application-notes.json");}}
  Dictionary<string,string> ReadNotes(){
   if(!File.Exists(NotesFile))return new Dictionary<string,string>();
@@ -25,6 +27,8 @@ partial class PanelApp {
  void SetupModes(ContextMenu menu){
   menu.Items.Add(new Separator());
   mouseMode=new MenuItem{Header="智能接管 · 鼠标或键盘输入时暂停",IsCheckable=true};
+  adaptiveMode=new MenuItem{Header="自动加速 · 明确应用直达，简单任务降低推理",IsCheckable=true,IsChecked=true};
+  menu.Items.Add(adaptiveMode);
   fastMode=new MenuItem{Header="简单指令优先快速模型",IsCheckable=true,ToolTip="仅选择当前服务商已配置的 Flash、Mini、Lite 或 Turbo 模型"};
   guideMenu=new MenuItem{Header="只读引导 · 选择窗口"};
   noteMenu=new MenuItem{Header="应用偏好 · 选择并编辑"};

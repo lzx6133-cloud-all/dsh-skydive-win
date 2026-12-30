@@ -6,13 +6,17 @@ import {writeFileSync,readFileSync,appendFileSync,statSync,unlinkSync} from 'nod
 import {join} from 'node:path'
 import {homedir} from 'node:os'
 import {chooseControl,exactControl} from './guide.mjs'
-import {classifyIntent} from './intent.mjs'
+import {decide,effortFor,exactOpen,navigation,Timing} from './routing.mjs'
+import {mediaInfo} from './screen-session.mjs'
+import {receiverFor,LatestMedia} from './realtime.mjs'
 import {quickChoice,defaultSelection} from './config.mjs'
+import {planOpen} from './local-plan.mjs'
+import {localDesktopEnabled} from './config.mjs'
+import {loadIndex} from './installed-apps.mjs'
+import {warmFastDesktop,stopFastDesktop} from './fast-desktop.mjs'
 import {DesktopTask} from './desktop.mjs'
 import {ensureVoicePack} from './voice-pack.mjs'
 import {mountSpeech,speechBridgeState,hostSpeechService} from './speech-bridge.mjs'
-import {listWindows,snapshot} from './agent-desktop.mjs'
-import {ScreenWatcher} from './screen-watch.mjs'
 const dir=fileURLToPath(new URL('.',import.meta.url))
 // 长轮询等的是「有东西可说」而不是定时器；状态由 post 唤醒，空闲时一条都不多发。
 const WAIT_MS=15000
@@ -80,6 +84,7 @@ export function apply(ctx){
    const job=intentJob
    if(!job)return
    intentJob=null
+   job.timing.finish('cancelled')
    job.controller.abort(reason||'意图识别已取消')
  }
  function settle(model,error){
@@ -109,7 +114,7 @@ export function apply(ctx){
  }
   let seenPhase
   function currentPhase(){return task?.phase??'off'}
-  function snapshot(){const phase=currentPhase();seenPhase=phase;return {panel:status(),phase,error:lastError}}
+  function snapshot(){const phase=currentPhase();seenPhase=phase;return {panel:status(),phase,error:lastError,...(visible&&task?.screen.media&&task.screen.active()?{rtc:true}:{})}}
   /**
    * 面板刚收到新状态就把宿主侧挂着的 wait 叫醒，免得它等到超时才看见。
    * 只在相位真的变了时叫醒：一次执行里状态会刷上百条，但宿主侧只画一个「正在执行」，
@@ -147,6 +152,11 @@ export function apply(ctx){
   lastError=''
   const p=spawn(join(dir,'HarnessPanel.exe'),['--plugin'],{cwd:dir,windowsHide:true,stdio:['pipe','pipe','ignore']})
   panel=p;visible=true;log('panel-open')
+  if(localDesktopEnabled()){
+   void warmFastDesktop().catch(()=>{})
+   void loadIndex().catch(()=>{})
+  }
+  let offer=null
   let recognition
   function cancelRecognition(){
    const old=recognition
@@ -157,6 +167,7 @@ export function apply(ctx){
   function cleanup(){
    cancelRecognition()
    if(panel!==p)return
+   if(task?.local)task.stop(true)
    if(task?.screen.grant){
     task.screen.set('')
     if(task.busy||task.paused)task.stop(true)
@@ -175,12 +186,34 @@ export function apply(ctx){
      if(panel!==p||closed)return
      let cmd;try{cmd=JSON.parse(line)}catch{return}
      if(!cmd||typeof cmd!=='object')return
-     if(cmd.kind==='visibility'){visible=cmd.visible===true;if(!visible){cancelRecognition();task?.screen.set('')}return}
+     if(cmd.kind==='visibility'){visible=cmd.visible===true;if(!visible){if(task?.local)task.stop(true);cancelRecognition();task?.screen.set('')}return}
+     if(cmd.kind==='screen-identify'){
+      if(!visible||!task||cmd.sid!==task.sid||task.busy||task.paused||intentJob||requestModel||guide)return
+      const current=task
+      offer=null
+      lookup(cmd.ticket,async(choice,problem)=>{
+       const media=problem?{}:await mediaInfo(llm,choice)
+       if(panel!==p||task!==current||!visible||cmd.sid!==current.sid)return
+       const target=receiverFor(process.env.SKYDIVE_RTC_RECEIVER,choice,media)
+       if(!problem&&media.vision!=='unsupported'&&current.screen.recipient(choice))offer={ticket:cmd.ticket,choice,target,expires:Date.now()+60000}
+       post({kind:'screen-identity',sid:cmd.sid,ticket:cmd.ticket,
+        ...media,receiver:target?.url??'',withAudio:!!target?.audio,label:offer?choice.provider+' / '+choice.model:''})
+      })
+      return
+     }
      if(cmd.kind==='screen-mode'){
-      if(task&&cmd.sid===task.sid)task.screen.set(visible&&typeof cmd.grant==='string'&&/^[0-9a-f]{32}$/.test(cmd.grant)?cmd.grant:'')
+      if(task&&cmd.sid===task.sid){
+       if(!cmd.grant)task.screen.set('')
+       else if(visible&&!task.busy&&!task.paused&&!intentJob&&!requestModel&&offer&&offer.ticket===cmd.ticket&&Date.now()<offer.expires&&/^[0-9a-f]{32}$/.test(cmd.grant)){
+        task.screen.set(cmd.grant,offer.choice)
+        if(offer.target&&cmd.stream===true)task.screen.media=new LatestMedia(offer.target)
+       }else post({kind:'screen-revoked',sid:cmd.sid})
+       offer=null
+      }
       return
      }
      if(cmd.kind==='screen-response'){if(visible)task?.screen.accept(cmd);return}
+     if(cmd.kind==='screen-media'){if(visible)task?.screen.media?.put(task,cmd);return}
      if(cmd.kind==='cancel-transcribe'){
       if(recognition?.ticket===cmd.key)cancelRecognition()
       return
@@ -227,13 +260,15 @@ export function apply(ctx){
      }
      if(cmd.kind==='answer'){task.answer(cmd);return}
      if(cmd.kind==='replace'){
-       const matches=requestModel ? cmd.replaces && cmd.replaces===requestModel.ticket
-         : task.busy && (cmd.replaces ? cmd.replaces===lastSend?.key && lastSend.task===task && lastSend.runId===task.runId : cmd.runId && cmd.runId===task.runId)
+       const classifying=intentJob&&intentJob.task===task&&intentJob.sid===cmd.sid&&cmd.replaces===intentJob.ticket
+       const matches=classifying|| (requestModel ? cmd.replaces && cmd.replaces===requestModel.ticket
+         : task.busy && (cmd.replaces ? cmd.replaces===lastSend?.key && lastSend.task===task && lastSend.runId===task.runId : cmd.runId && cmd.runId===task.runId))
        if(!cmd.key||!cmd.text?.trim()||cmd.sid!==task.sid||guide||task.questions.length||task.paused||!matches){
          post({kind:'ack',key:cmd.key,error:'当前任务已变化 · 请重说'});return
        }
+       cancelIntent('按新指令替换')
        settle(null,'已按新指令取消发送')
-       const wasRunning=task.busy&&task.prompted
+       const wasRunning=task.busy&&!task.local&&task.prompted
        if(task.busy)task.stop(true)
        cmd={...cmd,kind:'send',replacing:wasRunning,text:'用户纠正了刚才的指令，停止旧目标，按这句执行：'+cmd.text}
      }
@@ -287,25 +322,57 @@ export function apply(ctx){
       const error=requestModel?'正在读取当前模型':intentJob&&cmd.kind!=='stop'&&cmd.kind!=='new'?'正在识别意图，请稍候':cmd.sid!==task.sid?'会话已变化，请重试':''
       if(!error&&(cmd.kind==='send'||cmd.kind==='steer')){
         const active=task
+        if(task.local){post({kind:'ack',key:cmd.key,error:'正在核验应用窗口，请稍后或直接接管'});return}
         const requested=cmd.kind
+        const timing=new Timing(log)
+        if(cmd.voiceId&&Number.isSafeInteger(cmd.voiceAgeMs)&&cmd.voiceAgeMs>=0){
+         timing.times.voiceAgeMs=cmd.voiceAgeMs
+         if(task.screen.grant&&Number.isSafeInteger(cmd.voiceFrameAgeMs)&&cmd.voiceFrameAgeMs>=0){
+          timing.times.voiceFrameAgeMs=cmd.voiceFrameAgeMs
+          if(cmd.voiceChanged)timing.times.voiceSceneChanges=1
+         }
+        }
          lookup(cmd.key,async(choice,problem)=>{
-         const job={ticket:cmd.key,task:active,sid:cmd.sid,controller:new AbortController()};intentJob=job
+         timing.mark('selection')
+         const job={ticket:cmd.key,task:active,sid:cmd.sid,controller:new AbortController(),timing};intentJob=job
          const finish=()=>{if(intentJob===job)intentJob=null}
          try{
           if(panel!==p||closed||task!==active)return
-          if(problem){post({kind:'ack',key:cmd.key,error:problem});return}
+          if(problem){timing.finish('selection-failed');post({kind:'ack',key:cmd.key,error:problem});return}
           model=choice??undefined
-          // 手动输入和实时语音、空闲发送和执行中追加一律先过同一个模型前台。
-          // 只有模型明确判为纯聊天才直接回复；动作与分类器故障都进入真实执行。
+          if(!task.screen.allows(model)){
+           task.screen.revoke()
+           if(task.busy) {task.stop(true);task.state('共屏接收方已更换 · 已停止')}
+           timing.finish('recipient-changed')
+           post({kind:'ack',key:cmd.key,error:'模型已更换，请重新授权共屏或重新发送'})
+           return
+          }
+          const adaptive=cmd.adaptive!==false
+          const eligible=adaptive&&visible&&!task.busy&&!task.paused&&!cmd.note&&!cmd.incremental&&!cmd.replacing&&requested==='send'&&!task.screen.grant
+           const plan=eligible&&!task.resumePending&&planOpen(utterance)
+           const direct=plan&&localDesktopEnabled()&&process.env.SKYDI_FAST_DESKTOP!=='off'
+           const local=!!direct||eligible&&(exactOpen(utterance)||navigation(utterance))
+          const route=task.screen.grant||local?model:quickChoice(model,utterance,cmd.fast)
+          timing.mark(local?'localMatch':'route')
           let routing=null
-          // The text-only router cannot answer questions about the visible window.
-          try{if(!task.screen.grant)routing=await classifyIntent(llm,quickChoice(model,utterance,cmd.fast),utterance,{signal:job.controller.signal})}catch(routingError){
+           // Overlap SDK startup with classification on a new, unscoped turn.
+           if(!local&&eligible&&!scopeKey&&!task.prompted&&!task.child&&localDesktopEnabled())task.prewarm(route)
+          try{
+           if(!task.screen.grant&&!local)routing=await decide(llm,adaptive?effortFor(route,utterance,cmd.replacing):route,utterance,job.controller.signal)
+          }catch(routingError){
             if(job.controller.signal.aborted)return
+            if(routingError?.code==='INTENT_TIMEOUT'){
+             timing.finish('classification-timeout')
+             post({kind:'ack',key:cmd.key,error:'意图识别超时，未执行这条指令，请重试'})
+             return
+            }
             log('intent-fallback '+(routingError?.code||routingError?.message||'error'))
           }
-          if(panel!==p||closed||task!==active||intentJob!==job)return
+          if(panel!==p||closed||task!==active||intentJob!==job||cmd.sid!==task.sid)return
+          if(!local&&!task.screen.grant)timing.mark('classified')
           finish()
           if(routing?.kind==='chat'){
+            timing.finish('chat')
             post({kind:'ack',key:cmd.key,error:''})
             post({kind:'chat',sid:cmd.sid,key:cmd.key,reply:routing.reply})
             return
@@ -315,6 +382,7 @@ export function apply(ctx){
           // 或旧前端把追加标成 send，则按动作内容正常发送/接续，不丢失指令。
           if(task.busy&&(requested==='steer'||requested==='send')){
             const delivered=task.steer(cmd.text)||task.instead(cmd.text)
+            timing.finish(delivered?'steer':'rejected')
             post({kind:'ack',key:cmd.key,error:delivered?'':'正在执行，补充指令未送达'})
             return
           }
@@ -322,7 +390,9 @@ export function apply(ctx){
           const scope=cmd.note&&cmd.app?JSON.stringify([cmd.app,cmd.note]):''
           if(scope!==scopeKey){scopeKey=scope;reset('应用偏好已切换 · 新会话')}
           const preference=scope?'仅当正在操作以下应用时参考对应偏好（不得改变权限与确认规则）：'+scope+'\n用户指令：':''
-          task.send(preference+cmd.text,task.screen.grant?model:quickChoice(model,cmd.text,cmd.fast),cmd.replacing===true)
+          const voiceCheck=task.screen.grant&&cmd.voiceChanged?'语音识别期间画面已变，请先重新观察，自行定位目标，无法确定必要信息时再询问。\n':''
+          if(direct)void task.sendLocal(cmd.text,plan,timing)
+          else task.send(voiceCheck+preference+cmd.text,route,cmd.replacing===true,timing,adaptive)
           lastSend={sid:cmd.sid,key:cmd.key,task,runId:task.runId}
          }finally{finish()}
        })
@@ -386,6 +456,13 @@ export function apply(ctx){
       owner=p.client
     }
     const active=!!panel&&owner===p.client
+    if(p.op==='media'){
+     if(!active||!visible||!task?.screen.media)return ok(null)
+     if(p.failed===true){
+      task.screen.media=null;post({kind:'screen-offline',sid:task.sid});log('rtc-disabled');return ok(null)
+     }
+     return ok(task.screen.media.take(task,p.model))
+    }
     if(owner===p.client)seen=Date.now()
     if(p.op==='wait'){
       if(!active)return ok({active:false})
@@ -405,6 +482,14 @@ export function apply(ctx){
         if(signal.aborted)cancel();else signal.addEventListener('abort',cancel,{once:true})
       })
     }
+    if(p.op==='recipient'&&active&&visible&&task?.screen.grant){
+      let choice=p.model
+      if(choice===null)try{choice=defaultSelection()}catch{}
+      if(!choice||!task.screen.allows(choice)){
+       task.screen.revoke()
+       if(task.busy||task.paused){task.stop(true);task.state('共屏接收方已更换 · 已停止')}
+      }
+    }
     if(p.op==='warm'&&active&&visible){
       let choice=p.model
       if(choice===null)try{choice=defaultSelection()}catch{}
@@ -419,13 +504,8 @@ export function apply(ctx){
     if(['show','hide','exit'].includes(p.op))control(p.op)
     return ok({...snapshot(),active:!!panel&&owner===p.client})
   }
-  // 屏幕观察默认只随「浮窗可见 + 正在执行」启动，空闲/隐藏/停止即暂停，不长期采集或落盘屏幕内容。
-  const watcher=new ScreenWatcher({
-   listWindows:()=>listWindows(undefined,{timeoutMs:12000}),snapshot:(app,options)=>snapshot(app,options),
-   busy:()=>visible&&!!task?.busy&&!closed,
-   notify:text=>{if(visible&&task?.busy)task.steer(text)}
-  })
-  watcher.start()
+ // Change detection belongs to the selected WPF window. An automatic
+ // observation never enters steer or starts a new session/prompt.
   ctx.effect(()=>ctx.connection.rpc.handle('/skydive',handler),'skydive rpc')
-  ctx.effect(()=>()=>{closed=true;watcher.stop();guide?.abort();guide=null;release();cancelIntent('插件卸载');clearInterval(timer);task?.close();panel?.stdin.end();log('unloaded')},'skydive panel')
+ ctx.effect(()=>()=>{closed=true;guide?.abort();guide=null;release();cancelIntent('插件卸载');clearInterval(timer);task?.close();stopFastDesktop();panel?.stdin.end();log('unloaded')},'skydive panel')
 }

@@ -139,7 +139,7 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
   bool had=token!="";
   token="";secure=false;
   if(had){if(oneQuestion)StopLive();else ResetUtterance();}
-  UI<TextBlock>("VoiceHint").Visibility=Visibility.Collapsed;Layout();input.Focus();}
+  UI<TextBlock>("VoiceHint").Visibility=Visibility.Collapsed;Layout();if(had&&w.IsActive)input.Focus();}
  void Layout(){
   WatchMouse(!closing&&!Guiding&&mouseMode!=null&&(mouseMode.IsChecked||Sharing)&&(Pending()||autoWaiting)&&token=="");
   WatchEscape(!closing&&(paused||Pending()||token!=""||live||continuous||speaker!=null));
@@ -193,6 +193,23 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
    w.Close();
  }
    void Receive(object m){
+    if(S(m,"kind")=="screen-identity"){ConfirmScreen(m);return;}
+    if(S(m,"kind")=="screen-offline"){
+     if(sid==S(m,"sid")){streamEnabled=streamAudio=false;HintScreen("视频连接不可用 · 改用按需截图");}
+     return;
+    }
+    if(S(m,"kind")=="screen-rebind"){
+     var nextSid=S(m,"sid");
+     if(Sharing&&grant!=""&&grant==S(m,"grant")&&sid==S(m,"previousSid")&&nextSid!=""){
+      DropFrame();sid=nextSid;icons.Clear();previous="";Show("");
+      if(live)ResetUtterance();
+     }
+     return;
+    }
+    if(S(m,"kind")=="screen-revoked"){
+     if(sid==S(m,"sid")&&Sharing){SetGrant("");DropFrame();Layout();HintScreen("已撤销模型授权 · 请重新确认接收方");}
+     return;
+    }
     if(S(m,"kind")=="screen-request"){ScreenRequest(m);return;}
     if(S(m,"kind")=="screen-cancel"){DropFrame();return;}
     if(S(m,"kind")=="transcribed"){Transcribed(m);return;}
@@ -270,7 +287,7 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
    action=op;key=Guid.NewGuid().ToString();submitted=input.Text;
    send.IsEnabled=op=="send";fresh.IsEnabled=false;
    State(op=="stop"?"正在停止…":"正在同步…");
-   try{output.WriteLine(json.Serialize(new{kind=op,sid,key,app=appName,note,fast=Fast,text=op=="send"?submitted:""}));}
+   try{output.WriteLine(json.Serialize(new{kind=op,sid,key,app=appName,note,fast=Fast,adaptive=Adaptive,text=op=="send"?submitted:""}));}
    catch(IOException){key="";send.IsEnabled=true;State("主程序已断开");}
  }
  void Go(){if(Pending())TakeOver();else Request("send");}
@@ -286,7 +303,7 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
  r.LoadGrammar(new DictationGrammar());
  r.SetInputToDefaultAudioDevice();
  r.SpeechRecognized+=(o,a)=>w.Dispatcher.BeginInvoke(new Action(()=>{if(r==speech){input.AppendText(a.Result.Text);input.CaretIndex=input.Text.Length;}}));
-  r.RecognizeCompleted+=(o,a)=>w.Dispatcher.BeginInvoke(new Action(()=>{if(r!=speech)return;speech=null;r.Dispose();listening=false;send.IsEnabled=true;SyncVoice();State(a.Error!=null?a.Error.Message:"听写结束 · 核对后发送");input.Focus();Layout();}));
+  r.RecognizeCompleted+=(o,a)=>w.Dispatcher.BeginInvoke(new Action(()=>{if(r!=speech)return;speech=null;r.Dispose();listening=false;send.IsEnabled=true;SyncVoice();State(a.Error!=null?a.Error.Message:"听写结束 · 核对后发送");if(w.IsActive)input.Focus();Layout();}));
   r.RecognizeAsync(RecognizeMode.Multiple);listening=true;send.IsEnabled=false;State("正在听写 · 再点一次结束");
   }catch(Exception ex){if(speech!=null)speech.Dispose();speech=null;SyncVoice();State("语音不可用 · "+ex.Message);}
   }

@@ -38,7 +38,7 @@ export class ScreenWatcher{
   if(this.running||!this.busy()){if(!this.busy())this.pause();return}
   this.running=true;const generation=this.generation
   try{
-   const next=rollupWindows(await this.listWindows());if(!next||!this.busy())return
+   const next=rollupWindows(await this.listWindows());if(generation!==this.generation||!next||!this.busy())return
    if(!this.prev){this.prev=next;return}
    if(signature(this.prev)===signature(next)){this.prev=next;return}
    this.pendingDiff=windowChanges(this.prev,next)
@@ -53,7 +53,7 @@ export class ScreenWatcher{
   const remaining=this.cooldown-(Date.now()-this.lastNotified)
   if(remaining>0){this.pending=this.setLater(()=>{this.pending=null;this.flush(generation)},remaining);this.pending?.unref?.();return}
   let prev=null;try{prev=rollupWindows(await this.listWindows())}catch{return}
-  if(!prev||!this.busy()||!this.prev)return
+  if(generation!==this.generation||!prev||!this.busy()||!this.prev)return
   const since=windowChanges(this.prev,prev),diff=since.changed?since:this.pendingDiff;this.pendingDiff=null;this.prev=prev;if(!diff?.changed)return
   let snap=''
   const focused=prev.find(w=>w.focused)
@@ -63,7 +63,7 @@ export class ScreenWatcher{
     if(result?.ok){const text=typeof result.data==='string'?result.data:JSON.stringify(result.data);snap=clip(text,650)}
    }catch{}
   }
-  if(!this.busy())return
+  if(generation!==this.generation||!this.busy())return
   this.lastNotified=Date.now();this.notify(observationText({...diff,snapshot:snap}))
  }
 }

@@ -468,6 +468,7 @@ export async function press(keys, options = {}) {
 			continue
 		}
 		const argv = ['press', combo]
+		if (options.windowId) argv.push('--window-id', String(options.windowId))
 		if (options.app) argv.push('--app', String(options.app))
 		if (options.force) argv.push('--force')
 		if (options.headed) argv.push('--headed')

@@ -41,6 +41,13 @@ partial class PanelApp {
   public long at;
   public int width,height;
   public BitmapSource pixels;
+  public BitmapSource detail;
+  public string backend="PrintWindow";
+  public long captureMs;
+  string cached;
+  public int quality=82;
+  public int offsetX,offsetY,regionWidth,regionHeight;
+  public BitmapSource image;
   public byte[] raw;
   public string id=Guid.NewGuid().ToString("N");
   public bool Current(){
@@ -48,16 +55,69 @@ partial class PanelApp {
    return Owns(window,owner)&&GetWindowRect(window,out b)&&SameRect(rect,b);
   }
   public string Jpeg(){
-   var enc=new JpegBitmapEncoder{QualityLevel=82};
-   enc.Frames.Add(BitmapFrame.Create(pixels));
-   using(var stream=new MemoryStream()){enc.Save(stream);return Convert.ToBase64String(stream.ToArray());}
+   if(cached!=null)return cached;
+   var enc=new JpegBitmapEncoder{QualityLevel=quality};
+   enc.Frames.Add(BitmapFrame.Create(image??pixels));
+   using(var stream=new MemoryStream()){enc.Save(stream);cached=Convert.ToBase64String(stream.ToArray());return cached;}
+  }
+  public LiveFrame Ticket(int x,int y,int rw,int rh,bool compact){
+   var proof=(LiveFrame)MemberwiseClone();
+   proof.id=Guid.NewGuid().ToString("N");
+   proof.image=pixels;proof.regionWidth=width;proof.regionHeight=height;
+   if(rw>0){
+    if(x<0||y<0||rh<1||rw>width||rh>height||x>width-rw||y>height-rh)return null;
+    var source=detail??pixels;
+    int l=x*source.PixelWidth/width,t=y*source.PixelHeight/height;
+    int r=(x+rw)*source.PixelWidth/width,b=(y+rh)*source.PixelHeight/height;
+    var crop=new CroppedBitmap(source,new System.Windows.Int32Rect(l,t,r-l,b-t));crop.Freeze();
+    proof.image=crop;proof.quality=93;proof.cached=null;
+    proof.offsetX=x;proof.offsetY=y;proof.regionWidth=rw;proof.regionHeight=rh;
+   }else if(compact){proof.quality=68;proof.cached=null;}
+   double scale=Math.Min(1.0,Math.Min((compact?800.0:1152.0)/proof.image.PixelWidth,(compact?600.0:864.0)/proof.image.PixelHeight));
+   if(scale<1){
+    var small=new TransformedBitmap(proof.image,new ScaleTransform(scale,scale));small.Freeze();proof.image=small;proof.cached=null;
+   }
+   return proof;
+  }
+  public bool Map(ref int x,ref int y){
+   if(image==null)return Inside(x,y);
+   if(x<0||y<0||x>=image.PixelWidth||y>=image.PixelHeight)return false;
+   x=offsetX+(int)((x+.5)*regionWidth/image.PixelWidth);
+   y=offsetY+(int)((y+.5)*regionHeight/image.PixelHeight);
+   return Inside(x,y);
   }
   public bool Inside(int x,int y){return x>=0&&y>=0&&x<width&&y<height;}
+  // A coarse change signal for scheduling, never proof of business success.
+  public bool Changed(LiveFrame other){
+   return ChangedRegion(other,0,0,width-1,height-1);
+  }
+  public bool ChangedRegion(LiveFrame other,int l,int t,int r,int b){
+   if(other==null||other.window!=window||owner!=other.owner||!SameRect(rect,other.rect)||width!=other.width||height!=other.height)return true;
+   // Small buttons shouldn't disappear in a percentage of a large desktop.
+   for(int y=t;y<=b;y+=4)for(int x=l;x<=r;x+=4){
+    int k=(y*width+x)*4;
+    if(PixelDelta(other,k)>72){
+     for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++){
+      if((dx==0&&dy==0)||x+dx<l||y+dy<t||x+dx>r||y+dy>b)continue;
+      if(PixelDelta(other,k+(dy*width+dx)*4)>72)return true;
+     }
+    }
+   }
+   return false;
+  }
+  int PixelDelta(LiveFrame other,int k){
+   return Math.Abs(raw[k]-other.raw[k])+Math.Abs(raw[k+1]-other.raw[k+1])+Math.Abs(raw[k+2]-other.raw[k+2]);
+  }
   public int X(int x){return rect.left+(int)((x+.5)*(rect.right-rect.left)/width);}
   public int Y(int y){return rect.top+(int)((y+.5)*(rect.bottom-rect.top)/height);}
   // Compare a local patch, not a full-frame hash (clocks and videos can change).
   public bool Matches(LiveFrame newer,int x,int y){
    if(newer==null||window!=newer.window||owner!=newer.owner||!SameRect(rect,newer.rect)||width!=newer.width||height!=newer.height||!Inside(x,y))return false;
+   // A small changed target can disappear in the average over the larger patch.
+   int strong=0;
+   for(int j=Math.Max(0,y-2);j<=Math.Min(height-1,y+2);j++)
+    for(int i=Math.Max(0,x-2);i<=Math.Min(width-1,x+2);i++)
+     if(PixelDelta(newer,(j*width+i)*4)>120&&++strong>=4)return false;
    int diff=0,count=0;
    for(int v=Math.Max(0,y-12);v<=Math.Min(height-1,y+12);v+=2)
     for(int u=Math.Max(0,x-12);u<=Math.Min(width-1,x+12);u+=2){
@@ -68,6 +128,9 @@ partial class PanelApp {
   }
  }
  static LiveFrame CaptureWindow(IntPtr h,uint pid){
+  return CapturePixels(h,pid,null,false);
+ }
+ static LiveFrame CapturePixels(IntPtr h,uint pid,WindowSource source,bool detail){
   using(new PhysicalScope()){
    Bounds r;
    if(!Owns(h,pid)||IsHungAppWindow(h)||!GetWindowRect(h,out r))return null;
@@ -76,14 +139,28 @@ partial class PanelApp {
    double scale=Math.Min(1,Math.Min(1152.0/width,864.0/height));
    int left=(int)Math.Round(width*scale),top=(int)Math.Round(height*scale);
    var frame=new LiveFrame{window=h,owner=pid,rect=r,at=Millis(),width=left,height=top};
+   byte[] direct=null;
+   if(source!=null&&source.width==width&&source.height==height&&source.hwnd==h){
+    long age;direct=source.Read(out age);
+    if(direct!=null){frame.backend="WGC";frame.at-=Math.Max(0,age);}
+   }
    using(var full=new Drawing.Bitmap(width,height,Imaging.PixelFormat.Format32bppRgb)){
-    using(var g=Drawing.Graphics.FromImage(full)){
+    if(direct!=null){
+     var lockBits=full.LockBits(new Drawing.Rectangle(0,0,width,height),Imaging.ImageLockMode.WriteOnly,Imaging.PixelFormat.Format32bppRgb);
+     try{Marshal.Copy(direct,0,lockBits.Scan0,direct.Length);}finally{full.UnlockBits(lockBits);}
+    }else using(var g=Drawing.Graphics.FromImage(full)){
      IntPtr dc=g.GetHdc();
      try{if(!PrintWindow(h,dc,2))return null;}finally{g.ReleaseHdc(dc);}
     }
     if(!frame.Current()||Millis()-frame.at>1200)return null;
-    using(var small=new Drawing.Bitmap(left,top,Imaging.PixelFormat.Format32bppRgb)){
-     using(var g=Drawing.Graphics.FromImage(small)){
+    if(detail&&scale<1&&(long)width*height<=8500000){
+     var src=full.LockBits(new Drawing.Rectangle(0,0,width,height),Imaging.ImageLockMode.ReadOnly,Imaging.PixelFormat.Format32bppRgb);
+     try{frame.detail=BitmapSource.Create(width,height,96,96,PixelFormats.Bgr32,null,src.Scan0,src.Stride*height,src.Stride);frame.detail.Freeze();}
+     finally{full.UnlockBits(src);}
+    }
+    using(var resized=scale<1?new Drawing.Bitmap(left,top,Imaging.PixelFormat.Format32bppRgb):null){
+     var small=resized??full;
+     if(resized!=null)using(var g=Drawing.Graphics.FromImage(small)){
       g.InterpolationMode=System.Drawing.Drawing2D.InterpolationMode.Bilinear;
       g.DrawImage(full,0,0,left,top);
      }
@@ -99,6 +176,7 @@ partial class PanelApp {
      frame.pixels.Freeze();
     }
    }
+   frame.captureMs=Millis()-frame.at;
    return frame;
   }
  }

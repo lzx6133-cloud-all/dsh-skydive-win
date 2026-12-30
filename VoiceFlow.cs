@@ -7,13 +7,15 @@ using System.Windows.Controls;
 partial class PanelApp {
  readonly Queue<string> voiceQueue=new Queue<string>();
  sealed class VoiceStamp {
+  internal long observedAt,frameAt,visualRevision;
+  internal string grant;
   internal string id;
   internal int version;
   internal bool continuation;
  }
  readonly Dictionary<string,VoiceStamp> queuedStamps=new Dictionary<string,VoiceStamp>();
  VoiceStamp CurrentStamp(){
-  return new VoiceStamp{id=segmentId>0?voiceStream+"-"+segmentId:"",version=turn.version};
+  return new VoiceStamp{id=segmentId>0?voiceStream+"-"+segmentId:"",version=turn.version,observedAt=turn.observedAt,frameAt=turn.frameAt,visualRevision=turn.visualRevision,grant=turn.grant};
  }
  void ClearQueued(){voiceQueue.Clear();queuedStamps.Clear();}
  string DequeueVoice(){
@@ -22,6 +24,8 @@ partial class PanelApp {
  MenuItem wakeOnly,earlyMode;
  string replaceKey="";
  sealed class SpeechTurn {
+  internal long observedAt,frameAt,visualRevision;
+  internal string grant;
   internal string sent="",candidate="",caption="",stop="";
   internal int version;
   internal bool blocked;
@@ -49,7 +53,7 @@ partial class PanelApp {
   if(!speechTurns.TryGetValue(id,out item)){
    if(id<=latestSegment)return;
    latestSegment=id;
-   speechTurns.Add(id,item=new SpeechTurn());
+   speechTurns.Add(id,item=new SpeechTurn{observedAt=Millis(),frameAt=latest==null?0:latest.at,visualRevision=visualRevision,grant=grant});
   }
   if(version<=item.version)return;
   item.version=version;

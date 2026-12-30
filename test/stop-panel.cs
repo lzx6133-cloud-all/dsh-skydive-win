@@ -9,7 +9,8 @@ partial class PanelApp {
  void CheckScreen(MemoryStream stream){
   var surface=new Border{Background=System.Windows.Media.Brushes.OrangeRed};
   var sample=new Window{Content=surface,Title="Skydive capture fixture",Width=330,Height=210,Topmost=true,ShowInTaskbar=true,Left=25,Top=60};
-  int clicks=0,rightClicks=0;surface.MouseLeftButtonUp+=(o,e)=>clicks++;surface.MouseRightButtonUp+=(o,e)=>rightClicks++;
+  int clicks=0,rightClicks=0;bool toggle=false;
+  surface.MouseLeftButtonUp+=(o,e)=>{clicks++;if(toggle)surface.Background=System.Windows.Media.Brushes.ForestGreen;};surface.MouseRightButtonUp+=(o,e)=>rightClicks++;
   w.Left=SystemParameters.WorkArea.Right-480;w.Top=32;w.ShowActivated=false;welcome.Visibility=Visibility.Collapsed;w.Show();
   try{
    sample.Show();sample.Activate();
@@ -18,6 +19,7 @@ partial class PanelApp {
    BeginScreen(h,pid,"Screen test");
    PumpUntil(()=>latest!=null&&frameCount>=2);
    var first=latest;
+   if(first.Changed(first))throw new Exception("static frame");
    int x=first.width/2,y=first.height/2,k=(y*first.width+x)*4;
    if(first.raw[k+2]<230||first.raw[k]>40||Stage!=ScreenStage.Preview||stream.Length!=0)throw new Exception("private capture / color mismatch");
    if(!first.Jpeg().StartsWith("/9j/"))throw new Exception("invalid JPEG");
@@ -35,16 +37,46 @@ partial class PanelApp {
    if(!Project(new Point(area.ActualWidth/2,area.ActualHeight/2),out u,out v)||Math.Abs(x-u)>1||Math.Abs(y-v)>1||Project(new Point(-1,0),out u,out v))throw new Exception("projection");
    surface.Background=System.Windows.Media.Brushes.RoyalBlue;
    PumpUntil(()=>latest!=null&&latest.raw[k]>200);
-   if(first.Matches(latest,x,y)||Inject(first,latest,"click",x,y,x,y,0)!="STALE_FRAME")throw new Exception("changed pixels");
+   if(!first.Changed(latest)||first.Matches(latest,x,y)||Inject(first,latest,"click",x,y,x,y,0)!="STALE_FRAME")throw new Exception("changed pixels");
    var before=latest;sample.Left+=18;sample.UpdateLayout();
    if(Inject(before,before,"click",x,y,x,y,0)!="WINDOW_CHANGED")throw new Exception("window moved");
    PumpUntil(()=>latest!=null&&!SameRect(latest.rect,before.rect));
+   sample.Activate();SetForegroundWindow(h);
+   PumpUntil(()=>GetForegroundWindow()==h&&latest!=null);
    SetGrant(Guid.NewGuid().ToString("N"));busy=true;phase="running";runId="test-live";Layout();
    Action<string,string> request=(cmd,id)=>Receive(new System.Collections.Generic.Dictionary<string,object>{
     {"kind","screen-request"},{"id","one"},{"sid",sid},{"runId",runId},{"grant",grant},{"deadline",Millis()+3000},
-    {"args",new System.Collections.Generic.Dictionary<string,object>{{"action",cmd},{"gesture","click"},{"frameId",id},{"x",x},{"y",y}}}});
+    {"args",cmd=="screen_frame"?new System.Collections.Generic.Dictionary<string,object>{{"action",cmd}}:new System.Collections.Generic.Dictionary<string,object>{{"action",cmd},{"gesture","click"},{"frameId",id},{"x",x},{"y",y}}}});
    request("screen_frame","");
+   PumpUntil(()=>issued!=null);
+   var zoom=issued.Ticket(20,30,40,50,false);
+   int zx=39,zy=49;
+   if(zoom==null||!zoom.Map(ref zx,ref zy)||zx!=59||zy!=79||zoom.id==issued.id||zoom.Ticket(-1,10,10,10,false)!=null)throw new Exception("crop coordinates");
+   zx=40;zy=10;if(zoom.Map(ref zx,ref zy))throw new Exception("crop outside");
    if(issued==null||Stage!=ScreenStage.Acting)throw new Exception("no screen reply");
+   Action<object> vision=args=>Receive(new System.Collections.Generic.Dictionary<string,object>{
+    {"kind","screen-request"},{"id","test-zoom"},{"sid",sid},{"runId",runId},{"grant",grant},{"deadline",Millis()+3000},{"args",args}});
+   vision(new System.Collections.Generic.Dictionary<string,object>{{"action","screen_frame"},{"frameId",issued.id},{"x",20},{"y",20},{"endX",79},{"endY",69}});
+   PumpUntil(()=>issued!=null);
+   if(issued.image.PixelWidth!=60||issued.image.PixelHeight!=50)throw new Exception("crop dimensions");
+   vision(new System.Collections.Generic.Dictionary<string,object>{{"action","pointer"},{"gesture","mark"},{"frameId",issued.id},{"x",10},{"y",10}});
+   if(issued!=null||UI<Canvas>("PointerTrail").Children.Count==0||clicks!=0)throw new Exception("mark affected pointer");
+   // A focused title bar can keep animating after the window activates.
+   long activatedAt=Millis();
+   PumpUntil(()=>latest!=null&&latest.at>=activatedAt+400&&stillFrames>=3);
+   request("screen_frame","");PumpUntil(()=>issued!=null);
+   long saved=stream.Length;
+   vision(new System.Collections.Generic.Dictionary<string,object>{{"action","screen_frame"},{"frameId",issued.id},{"waitMs",180}});
+   PumpUntil(()=>stream.Length>saved);
+   if(!System.Text.Encoding.UTF8.GetString(stream.ToArray()).Contains("unchanged")||issued!=null){
+    string desc=System.Text.Encoding.UTF8.GetString(stream.ToArray(),(int)saved,(int)(stream.Length-saved));
+    throw new Exception("unchanged wait "+desc.Substring(0,Math.Min(desc.Length,295))+" "+Stage);
+   }
+   request("screen_frame","");PumpUntil(()=>issued!=null);
+   vision(new System.Collections.Generic.Dictionary<string,object>{{"action","screen_frame"},{"frameId",issued.id},{"waitMs",1600}});
+   surface.Background=System.Windows.Media.Brushes.SkyBlue;
+   PumpUntil(()=>issued!=null);
+   Console.WriteLine("Region, mark, stable wait, changed wait OK");
    var proof=issued.id;
    PhysicalInput("click");PumpUntil(()=>pauseSent!="");
    if(issued!=null||latest!=null||Stage!=ScreenStage.Paused)throw new Exception("pause failed");
@@ -56,16 +88,25 @@ partial class PanelApp {
    if(clicks!=0||!System.Text.Encoding.UTF8.GetString(stream.ToArray()).Contains("STALE_FRAME"))throw new Exception("old proof");
    sample.Activate();SetForegroundWindow(h);
    PumpUntil(()=>GetForegroundWindow()==h&&latest!=null);
-   int prior=clicks;
-   request("screen_frame","");proof=issued.id;
+   int prior=clicks;toggle=true;
+   request("screen_frame","");PumpUntil(()=>issued!=null);proof=issued.id;
    using(new PhysicalScope())if(GetForegroundWindow()!=h||!Hits(h,latest.X(x),latest.Y(y)))throw new Exception("fixture foreground="+(GetForegroundWindow()==h)+" on top="+Hits(h,latest.X(x),latest.Y(y)));
    request("pointer",proof);
    if(issued!=null||latest!=null)throw new Exception("delivery failed: "+UI<TextBlock>("ScreenStatus").Text);
+   PumpUntil(()=>System.Text.Encoding.UTF8.GetString(stream.ToArray()).Contains("verifyMs"));
+   var response=System.Text.Encoding.UTF8.GetString(stream.ToArray()).Trim().Split('\n');
+   Console.WriteLine("Post-click verification: "+response[response.Length-1].Substring(Math.Max(0,response[response.Length-1].Length-120))+" clicks="+clicks+" before="+prior);
+   if(!response[response.Length-1].Contains("target_changed"))throw new Exception("no target change detected");
    request("screen_frame","");
    try{PumpUntil(()=>clicks==prior+1&&latest!=null&&issued!=null);}
    catch{Console.Error.WriteLine("delivery clicks="+clicks+" before="+prior+" fresh="+(latest!=null)+" issued="+(issued!=null)+" hint="+screenHint);throw;}
    if(issued.id==proof)throw new Exception("post-action replay");
    request("pointer",proof);
+   string stableReply=null;
+   VerifyPointer(latest,"click",x,y,reply=>stableReply=json.Serialize(reply));
+   PumpUntil(()=>stableReply!=null);
+   if(!stableReply.Contains("unchanged"))throw new Exception("false change on stable frame "+stableReply);
+   Console.WriteLine("Stable frame: "+stableReply);
    TakeOver();
    if(clicks!=prior+1||Sharing||grant!=""||frameTimer.IsEnabled||UI<Image>("FrameView").Source!=null)throw new Exception("replay or takeover");
    busy=paused=false;phase="idle";key="";runId="";

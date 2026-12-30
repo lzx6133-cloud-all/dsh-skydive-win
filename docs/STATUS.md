@@ -1,4 +1,20 @@
-# 已发布版本 3.6.2
+# 4.0.0
+
+[GitHub Release v4.0.0](https://github.com/lzx6133-cloud-all/dsh-skydive-win/releases/tag/v4.0.0) · [npm 4.0.0](https://www.npmjs.com/package/dsh-skydive-win/v/4.0.0)
+
+从公开版本 3.6.2 升级可同时获得此前 3.6.3 和 3.7.0 的本机改动。新增本地应用启动、按进程绑定的搜索、填写回读与重复失败拦截。切窗和按键保留目标窗口 ID，目标失焦后停止发送旧按键。共屏工具随授权状态调整，连续媒体需要单独配置。
+
+本机 13 组回归通过。真实浮窗与独立窗口测试覆盖切换、焦点丢失、应用名不匹配、常驻工具和 CLI 按键路径。
+
+## 3.7.0 本地版本
+
+本机验证版本。增加可选 Windows Graphics Capture、局部高清截图、画面与控件等待、坐标再核验、预览标注、视觉计时和可选 WebRTC 发送器。接收端须另行配置。未发布到 GitHub 或 npm。
+
+## 3.6.3 本地版本
+
+已加入分段计时、明确应用指令直达、简单任务动态推理、本机画面变化检测和指针效果核验。修复了跨任务观察、切换模型后的共屏授权与截图历史隔离、分类中纠正旧指令三个问题。GitHub 与 npm 尚未发布此版本。
+
+## 已发布版本 3.6.2
 
 [GitHub Release v3.6.2](https://github.com/lzx6133-cloud-all/dsh-skydive-win/releases/tag/v3.6.2) 对应提交 `f554317`。[npm 3.6.2](https://www.npmjs.com/package/dsh-skydive-win/v/3.6.2) 于 2026-12-28 16:44:28（Asia/Shanghai）发布，带 SLSA provenance。公开包共 44 个文件，SHA-512 校验通过。主分支和标签 CI、发布及 DSH 兼容性检查均通过。
 

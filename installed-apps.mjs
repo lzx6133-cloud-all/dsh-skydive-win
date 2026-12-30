@@ -204,6 +204,9 @@ export function normalizeEntries(rows) {
 	return out
 }
 
+export function cachedEntries(){
+	return readIndex(indexFile())?.entries ?? []
+}
 function readIndex(file, allowStale = false) {
 	try {
 		const info = statSync(file)

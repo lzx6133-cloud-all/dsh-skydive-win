@@ -175,6 +175,21 @@ test('宿主路由：手动/语音/执行中追加统一过模型前台，聊天
 		assert.equal(steered[1].text, '那个东西关小一点')
 		assert.equal(observed.length, beforeBusyBad + 2)
 		assert.equal(ack('busy-bad').error, '')
+		active.busy = active.prompted = false
+		const screen = (kind, ticket, grant) => panel.stdout.write(JSON.stringify({kind, sid, ticket, grant}) + '\n')
+		const grant = 'c'.repeat(32)
+		screen('screen-mode', 'unknown', grant)
+		await until(() => events.some(e => e.kind === 'screen-revoked'), '拒绝伪造授权')
+		assert.equal(active.screen.grant, '')
+		screen('screen-identify', 'identify')
+		assert.equal((await call('wait')).ticket, 'identify')
+		await call('selection', {ticket: 'identify', model: route})
+		await until(() => events.some(e => e.kind === 'screen-identity' && e.label === route.provider + ' / ' + route.model), '显示接收方')
+		screen('screen-mode', 'identify', grant)
+		await until(() => active.screen.grant === grant, '授权已确认')
+		await call('recipient', {model: {...route, provider: 'changed'}})
+		assert.equal(active.screen.grant, '')
+		assert.equal(events.filter(e => e.kind === 'screen-revoked').length, 2)
 	} finally {
 		DesktopTask.prototype.send = originalSend
 		DesktopTask.prototype.steer = originalSteer
