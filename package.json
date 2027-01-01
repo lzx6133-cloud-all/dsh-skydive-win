@@ -38,6 +38,7 @@
     "index.js",
     "client.js",
     "config.mjs",
+    "model-choice.mjs",
     "confirmation.mjs",
     "guide.mjs",
     "intent.mjs",

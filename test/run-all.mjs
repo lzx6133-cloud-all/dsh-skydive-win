@@ -48,8 +48,8 @@ const add = spec => (steps.push(spec), spec)
 add({
   label: 'node --test 协议/模式/应用识别/意图分类/常驻MCP/观察器/模型桥',
   cmd: process.execPath,
-  args: ['--test', 'test/protocol.mjs', 'test/modes.mjs', 'test/instant.mjs', 'test/apps.mjs', 'test/app-ai.mjs', 'test/app-general.mjs', 'test/fast-desktop.mjs', 'test/screen-watch.mjs', 'test/provider-bridge.mjs', 'test/intent.mjs', 'test/mcp-resident.mjs', 'test/intent-routing.mjs'],
-  files: ['test/protocol.mjs', 'test/modes.mjs', 'test/instant.mjs', 'test/apps.mjs', 'test/app-ai.mjs', 'test/app-general.mjs', 'test/fast-desktop.mjs', 'test/screen-watch.mjs', 'test/provider-bridge.mjs', 'test/intent.mjs', 'test/mcp-resident.mjs', 'test/intent-routing.mjs'],
+  args: ['--test', 'test/protocol.mjs', 'test/modes.mjs', 'test/instant.mjs', 'test/apps.mjs', 'test/app-ai.mjs', 'test/app-general.mjs', 'test/fast-desktop.mjs', 'test/screen-watch.mjs', 'test/provider-bridge.mjs', 'test/intent.mjs', 'test/mcp-resident.mjs', 'test/intent-routing.mjs', 'test/model-picker.mjs'],
+  files: ['test/protocol.mjs', 'test/modes.mjs', 'test/instant.mjs', 'test/apps.mjs', 'test/app-ai.mjs', 'test/app-general.mjs', 'test/fast-desktop.mjs', 'test/screen-watch.mjs', 'test/provider-bridge.mjs', 'test/intent.mjs', 'test/mcp-resident.mjs', 'test/intent-routing.mjs', 'test/model-picker.mjs'],
   timeout: 300000,
 })
 

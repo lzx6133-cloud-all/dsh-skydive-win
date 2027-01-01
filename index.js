@@ -10,6 +10,7 @@ import {decide,effortFor,exactOpen,navigation,Timing} from './routing.mjs'
 import {mediaInfo} from './screen-session.mjs'
 import {receiverFor,LatestMedia} from './realtime.mjs'
 import {quickChoice,defaultSelection} from './config.mjs'
+import {readModelChoice,writeModelChoice} from './model-choice.mjs'
 import {planOpen} from './local-plan.mjs'
 import {localDesktopEnabled} from './config.mjs'
 import {loadIndex} from './installed-apps.mjs'
@@ -104,6 +105,9 @@ export function apply(ctx){
    waiter?.({active:true,ticket})
  }
  const home=join(homedir(),'.dsh')
+ // SkyDive's own model choice is optional; absent means follow the main window.
+ const modelFile=join(home,'skydive-private','model.json')
+ let savedModel=readModelChoice(modelFile)
  // 追加写 + 8KB 上限：以前每次覆盖，出问题时只能看到最后一行，没法回溯。
  const log=s=>{
   try{
@@ -451,6 +455,16 @@ export function apply(ctx){
     if(peer.principal.kind!=='owner'||method!=='panel')return {ok:false,error:{code:'skydive/denied',message:'Owner required',details:{}}}
     const ok=value=>({ok:true,value})
     if(!p?.client)return ok({active:false})
+    // The sidebar can read or change the selection without opening the floating panel.
+    if(p.op==='model-get')return ok({model:savedModel})
+    if(p.op==='model-set'){
+     try{
+      savedModel=writeModelChoice(modelFile,p.model??null)
+      return ok({model:savedModel})
+     }catch(error){
+      return ok({model:savedModel,error:String(error?.message||error)})
+     }
+    }
     if(p.op==='show'||(panel&&p.op==='status'&&(!owner||Date.now()-seen>12000))){
       if(owner!==p.client)release()
       owner=p.client
