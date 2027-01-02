@@ -48,8 +48,8 @@ const add = spec => (steps.push(spec), spec)
 add({
   label: 'node --test 协议/模式/应用识别/意图分类/常驻MCP/观察器/模型桥',
   cmd: process.execPath,
-  args: ['--test', 'test/protocol.mjs', 'test/modes.mjs', 'test/instant.mjs', 'test/apps.mjs', 'test/app-ai.mjs', 'test/app-general.mjs', 'test/fast-desktop.mjs', 'test/screen-watch.mjs', 'test/provider-bridge.mjs', 'test/intent.mjs', 'test/mcp-resident.mjs', 'test/intent-routing.mjs'],
-  files: ['test/protocol.mjs', 'test/modes.mjs', 'test/instant.mjs', 'test/apps.mjs', 'test/app-ai.mjs', 'test/app-general.mjs', 'test/fast-desktop.mjs', 'test/screen-watch.mjs', 'test/provider-bridge.mjs', 'test/intent.mjs', 'test/mcp-resident.mjs', 'test/intent-routing.mjs'],
+  args: ['--test', 'test/protocol.mjs', 'test/modes.mjs', 'test/instant.mjs', 'test/apps.mjs', 'test/app-ai.mjs', 'test/app-general.mjs', 'test/fast-desktop.mjs', 'test/screen-watch.mjs', 'test/provider-bridge.mjs', 'test/intent.mjs', 'test/mcp-resident.mjs', 'test/intent-routing.mjs', 'test/model-picker.mjs', 'test/model-sync.mjs'],
+  files: ['test/protocol.mjs', 'test/modes.mjs', 'test/instant.mjs', 'test/apps.mjs', 'test/app-ai.mjs', 'test/app-general.mjs', 'test/fast-desktop.mjs', 'test/screen-watch.mjs', 'test/provider-bridge.mjs', 'test/intent.mjs', 'test/mcp-resident.mjs', 'test/intent-routing.mjs', 'test/model-picker.mjs', 'test/model-sync.mjs'],
   timeout: 300000,
 })
 
@@ -283,7 +283,7 @@ for (const spec of steps) {
   const r = sh(spec.cmd, spec.args, {timeout: spec.timeout, env: spec.env})
   const ms = Date.now() - t0
   const out = clean(r.stdout) + '\n' + clean(r.stderr)
-  const asrSkip = spec.label.includes('asr-file') && r.status === 0 && /^skip:/m.test(out)
+    const asrSkip = r.status === 0 && /^skip:/m.test(out) && (spec.label.includes('asr-file') || spec.label === 'node test/accuracy.mjs')
   const state = r.error ? 'FAIL' : asrSkip ? 'SKIP' : r.status === 0 ? 'PASS' : 'FAIL'
   const detail = r.error
     ? `无法启动：${r.error.message}`

@@ -2,7 +2,9 @@ import {join} from 'node:path'
 import {homedir} from 'node:os'
 import {readFileSync,writeFileSync,mkdirSync,statSync} from 'node:fs'
 import {createRequire} from 'node:module'
-export const home=join(homedir(),'.dsh'), work=join(home,'skydive-private')
+import {home,dshHome} from './home.mjs'
+export {home}
+export const work=join(home,'skydive-private')
 const local=process.env.LOCALAPPDATA||join(homedir(),'AppData','Local')
 // Electron exposes ASAR contents through its own fs implementation. Probe
 // the actual entry point, since partial installations can contain both roots.
@@ -38,7 +40,7 @@ function readProfile(){
 // The parent path must honor the same desktop switch as the SDK.
 export function localDesktopEnabled(){
  // Never trust a cached desktop profile after the host switches users.
- if(join(homedir(),'.dsh')!==home)return false
+ if(dshHome()!==home)return false
  try{
   const cua=readProfile().section('ui-cua')
   return cua?.disabled!==true&&cua?.config?.enabled!==false

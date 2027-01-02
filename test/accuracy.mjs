@@ -174,6 +174,24 @@ function buildSamples() {
   return manifest
 }
 
+function hasSapiChineseVoice() {
+  // The hosted Windows runner may have the voice pack but no Chinese SAPI
+  // desktop voice. Probe the documented voice explicitly so sample generation
+  // is reported as an environment skip instead of a misleading test failure.
+  const script = `
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.Speech
+$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+$names = @($s.GetInstalledVoices() | ForEach-Object { $_.VoiceInfo.Name })
+$s.Dispose()
+if ($names -contains 'Microsoft Huihui Desktop') { exit 0 } else { exit 3 }
+`
+  const run = spawnSync('powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+    {encoding: 'utf8', timeout: 30000})
+  return run.status === 0
+}
+
 function loadManifest() {
   if (existsSync(manifestPath)) {
     try {
@@ -182,6 +200,10 @@ function loadManifest() {
       const all = [...m.samples, ...m.vad].every(s => existsSync(s.path))
       if (same && all) return m
     } catch {}
+  }
+  if (!hasSapiChineseVoice()) {
+    console.log('skip: SAPI voice "Microsoft Huihui Desktop" is not installed on this machine')
+    process.exit(0)
   }
   return buildSamples()
 }

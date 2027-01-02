@@ -10,6 +10,7 @@ import {execFile} from 'node:child_process'
 import {existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync} from 'node:fs'
 import {dirname, isAbsolute, join} from 'node:path'
 import {homedir} from 'node:os'
+import {home as dshHome} from './home.mjs'
 
 // v2 records the real known-folder source so Desktop shortcuts can be preferred.
 const INDEX_VERSION = 2
@@ -30,7 +31,7 @@ function validStore(row) {
 }
 
 export function indexFile() {
-	return process.env.SKYDI_APP_INDEX || join(homedir(), '.dsh', 'skydive-private', 'app-index.json')
+	return process.env.SKYDI_APP_INDEX || join(dshHome, 'skydive-private', 'app-index.json')
 }
 
 export function normalizeName(value) {
