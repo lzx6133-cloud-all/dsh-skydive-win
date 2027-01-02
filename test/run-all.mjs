@@ -283,7 +283,7 @@ for (const spec of steps) {
   const r = sh(spec.cmd, spec.args, {timeout: spec.timeout, env: spec.env})
   const ms = Date.now() - t0
   const out = clean(r.stdout) + '\n' + clean(r.stderr)
-  const asrSkip = spec.label.includes('asr-file') && r.status === 0 && /^skip:/m.test(out)
+    const asrSkip = r.status === 0 && /^skip:/m.test(out) && (spec.label.includes('asr-file') || spec.label === 'node test/accuracy.mjs')
   const state = r.error ? 'FAIL' : asrSkip ? 'SKIP' : r.status === 0 ? 'PASS' : 'FAIL'
   const detail = r.error
     ? `无法启动：${r.error.message}`
