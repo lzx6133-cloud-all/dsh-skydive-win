@@ -14,6 +14,12 @@ new Function('window',readFileSync(join(here,'..','client.js'),'utf8'))(fakeWind
 const client=loaded.factory(()=>({}))
 const {modelChoiceFor,modelDisplayName,visibleModelGroups}=client.__test
 
+test('the client keeps its original hard dependencies; catalog access is optional',()=>{
+ assert.deepEqual(client.inject,['slots','connection','sessions','modelDirectories'])
+ const pkg=JSON.parse(readFileSync(join(here,'..','package.json'),'utf8'))
+ assert.ok(pkg.files.includes('docs/model-picker.png'))
+})
+
 const groups=[
  {id:'deepseek-account',name:'DeepSeek 账号',models:[{id:'deepseek-v4',name:'DeepSeek V4'},{id:'deepseek-reasoner',name:'DeepSeek Reasoner'}]},
  {id:'opencode-go',name:'opencode-go',models:[

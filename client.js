@@ -298,9 +298,13 @@ window.__ModuleLoader__.load({
       async function loadCatalog(){
         setCatalogLoading(true);setCatalogError('')
         try{
-          const remote=typeof ctx.get==='function'?ctx.get('remote'):ctx.remote
-          if(typeof remote?.models?.catalog!=='function')throw Error('模型目录服务不可用')
-          const result=await remote.models.catalog()
+          // Optional catalog capability: never make it a hard load dependency
+          // of the plugin, so older hosts without this service still activate.
+          let models
+          try{models=typeof ctx.get==='function'?(ctx.get('remote:models')??ctx.get('remote.models')):undefined}catch{}
+          if(!models?.catalog){try{models=ctx.remote?.models}catch{}}
+          if(typeof models?.catalog!=='function')throw Error('模型目录服务不可用')
+          const result=await models.catalog()
           if(!result?.ok)throw Error(result?.error?.message||result?.error?.code||'读取模型目录失败')
           setCatalog(result.value)
         }catch(e){setCatalogError(String(e?.message||e))}
@@ -479,7 +483,7 @@ window.__ModuleLoader__.load({
     return ()=>{media(false);abort.abort()}
    },'skydive launcher')
   }
-  return {inject:['slots','connection','sessions','modelDirectories','remote','remote.models'],apply,__test:{modelChoiceFor,modelDisplayName,visibleModelGroups,overrideModelSelection}}
+    return {inject:['slots','connection','sessions','modelDirectories'],apply,__test:{modelChoiceFor,modelDisplayName,visibleModelGroups,overrideModelSelection}}
  },
  meta:()=>({stylesheets:{}})
 })
