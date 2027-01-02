@@ -5,6 +5,7 @@ using System.Windows.Input;
 
 partial class PanelApp {
  bool compactTask,historyOpen,historyTouched;
+ double turnCost,totalCost;
  int historyCount,historyErrors;
  string historyCache="";
  // desktop 是宿主唯一的电脑操控工具；历史里若出现裸工具名，换成界面用语。
@@ -19,9 +20,9 @@ partial class PanelApp {
   historyCache=cache;
   var list=UI<StackPanel>("HistoryList");
   list.Children.Clear();historyErrors=0;historyCount=items.Length;
-  // 有步骤时默认把记录展开，一次操作就能看完；用户手动收起后不再自动弹开。
-  if(items.Length>0&&!historyTouched)historyOpen=true;
-  for(int i=items.Length-1;i>=Math.Max(0,items.Length-30);i--){
+  // Codex 式摘要：默认只显示一行（步骤数 · 错误数 · 花费），需要时点开看最近几步。
+  if(items.Length==0)historyOpen=false;
+  for(int i=items.Length-1;i>=Math.Max(0,items.Length-6);i--){
    object item=items[i];
    string outcome=S(item,"outcome");
    bool failed=outcome=="error"||outcome=="stale"||outcome=="ineffective";
@@ -48,10 +49,13 @@ partial class PanelApp {
   Layout();
  }
  void HistoryLayout(bool visible){
-  UI<Border>("TaskHistory").Visibility=visible&&historyCount>0?Visibility.Visible:Visibility.Collapsed;
-  UI<ScrollViewer>("HistoryScroll").Visibility=historyOpen?Visibility.Visible:Visibility.Collapsed;
+  bool hasCost=turnCost>0.00005;
+  UI<Border>("TaskHistory").Visibility=visible&&(historyCount>0||hasCost)?Visibility.Visible:Visibility.Collapsed;
+  UI<ScrollViewer>("HistoryScroll").Visibility=historyOpen&&historyCount>0?Visibility.Visible:Visibility.Collapsed;
   var toggle=UI<Button>("HistoryToggle");
-  toggle.Content=(historyOpen?"收起记录":"操作记录")+"  ·  最近 "+historyCount+" 步"+(historyErrors>0?"  ·  "+historyErrors+" 次出错":"")+(historyOpen?"  ▴":"  ▾");
+  string money=hasCost?"  ·  ¥"+turnCost.ToString("0.0000",System.Globalization.CultureInfo.InvariantCulture):"";
+  string err=historyErrors>0?"  ·  "+historyErrors+" 次出错":"";
+  toggle.Content=historyCount>0?("步骤 "+historyCount+err+money+(historyOpen?"  ▾":"  ▸")):money.Trim();
   toggle.Foreground=historyErrors>0?System.Windows.Media.Brushes.Firebrick:(System.Windows.Media.Brush)w.FindResource("InfoText");
  }
  bool HistoryCommand(string text){
@@ -112,7 +116,7 @@ partial class PanelApp {
   var pause=UI<Button>("PauseTaskButton");
   pause.Visibility=canPause?Visibility.Visible:Visibility.Collapsed;
   pause.IsEnabled=pauseSent!=runId;
-  pause.Margin=new Thickness(0,3,compact?122:65,0);
+  pause.Margin=new Thickness(0,2,compact?144:87,0);
   HistoryLayout(!compact&&!welcomeOn&&!asking&&!Guiding);
   var badge=UI<Border>("Notice");
   string label=asking?(secure?"等待手动授权":"等待回答"):paused?"已暂停":compact?(busy?"执行中":"发送中"):"";
@@ -121,7 +125,7 @@ partial class PanelApp {
   bool warning=paused||asking&&secure;
   badge.Background=(System.Windows.Media.Brush)w.FindResource(warning?"WarningFill":"InfoFill");
   UI<TextBlock>("NoticeLabel").Foreground=(System.Windows.Media.Brush)w.FindResource(warning?"WarningText":"InfoText");
-  status.Margin=new Thickness(label==""?30:asking&&secure?118:100,8,paused?130:canPause?(compact?180:123):compact?123:UI<Button>("Take").Visibility==Visibility.Visible?66:9,6);
+  status.Margin=new Thickness(label==""?28:asking&&secure?118:100,5,paused?152:canPause?(compact?202:145):compact?145:UI<Button>("Take").Visibility==Visibility.Visible?88:30,5);
   var row=UI<Border>("QueuedRow");
   row.Visibility=voiceQueue.Count>0&&!welcomeOn&&!asking?Visibility.Visible:Visibility.Collapsed;
   var preview=UI<TextBlock>("QueuedText");

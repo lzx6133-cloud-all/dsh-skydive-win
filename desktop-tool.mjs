@@ -15,7 +15,8 @@ import {planOpen,executeOpen} from './local-plan.mjs'
 import {fieldPlan,failureGate} from './field-plan.mjs'
 import {commitRisk} from './confirmation.mjs'
 import {listInstalled, resolveInstalled} from './installed-apps.mjs'
-import {fastStartSearch, probeLaunch, fastFocus, fastListApps} from './fast-desktop.mjs'
+import {fastStartSearch, probeLaunch, fastFocus, fastListApps, fastTypeText} from './fast-desktop.mjs'
+import * as animator from './animator-bridge.mjs'
 import {verifyLaunch} from './app-ai.mjs'
 
 export const name = 'skydive-desktop'
@@ -113,12 +114,12 @@ function pickWindowCandidates(error) {
 // 同一次调用里的自动重试：窗口不唯一时只使用已聚焦的候选。
 // 这些重试都对应「用户明确要求操作界面」，不是绕开审批。
 async function snapshotWithWindow(app, args, timeoutMs) {
-	const first = await ad.snapshot(args.windowId ? null : app, {windowId: args.windowId, timeoutMs, mcp: true})
+	const first = await ad.snapshot(args.windowId ? null : app, {windowId: args.windowId, timeoutMs, mcp: true, includeBounds: true})
 	if (first.ok || args.windowId || args.strict || String(first.error?.code) !== 'AMBIGUOUS_TARGET') return first
 	const candidates = pickWindowCandidates(first.error)
 	const chosen = candidates.find(c => c.is_focused)
 	if (!chosen) return first
-	const second = await ad.snapshot(null, {windowId: chosen.id, timeoutMs, mcp: true})
+	const second = await ad.snapshot(null, {windowId: chosen.id, timeoutMs, mcp: true, includeBounds: true})
 	if (second.ok) second.autoWindow = chosen.id
 	return second.ok ? second : first
 }
@@ -323,6 +324,7 @@ async function dispatch(args) {
 			break
 		case 'snapshot':
 			result = await snapshotWithWindow(app, args, runTimeout)
+			if (result?.ok) animator.remember(result, args.windowId)
 			break
 		case 'find': {
 			const located = await waitForElement(args, runTimeout)
@@ -330,6 +332,7 @@ async function dispatch(args) {
 			result = located.found
 			result.ref = located.ref
 			result.windowId = located.windowId
+			animator.remember(result, args.windowId)
 			break
 		}
 		case 'click': {
@@ -337,7 +340,9 @@ async function dispatch(args) {
 			if (resolved.error) return {ok: false, action, error: resolved.error, elapsedMs: 0}
 			const ref = resolved.ref || (await findRef(args, runTimeout)).ref
 			if (!ref) return {ok: false, action, error: {code: 'ELEMENT_NOT_FOUND', message: '没能把 target 解析成 ref'}, elapsedMs: 0}
+			await animator.preview(ref, 'click', args.windowId)
 			result = await ad.click(ref, {timeoutMs: runTimeout, mcp: true})
+			animator.finish()
 			result.ref = ref
 			break
 		}
@@ -354,7 +359,9 @@ async function dispatch(args) {
 			const resolved = resolveRef(args)
 			const ref = resolved.ref || (resolved.text ? (await findRef(args, runTimeout)).ref : null)
 			if (!ref) return {ok: false, action, error: resolved.error || {code: 'TARGET_REQUIRED', message: 'set_value 需要 target（ref 或元素文字）'}, elapsedMs: 0}
+			await animator.preview(ref, 'move', args.windowId)
 			result = await ad.setValue(ref, String(args.text ?? ''), {timeoutMs: runTimeout, mcp: true})
+			animator.finish()
 			result.ref = ref
 			break
 		}
@@ -368,7 +375,9 @@ async function dispatch(args) {
 			const resolved = resolveRef(args)
 			const ref = resolved.ref || (resolved.text ? (await findRef(args, runTimeout)).ref : null)
 			if (!ref) return {ok: false, action, error: resolved.error || {code: 'TARGET_REQUIRED', message: 'scroll 需要一个可滚动元素的 ref'}, elapsedMs: 0}
+			await animator.preview(ref, 'move', args.windowId)
 			result = await ad.scroll({ref, direction: args.direction, amount: args.amount, deltaX: args.deltaX, deltaY: args.deltaY, timeoutMs: runTimeout, mcp: true})
+			animator.finish()
 			result.ref = ref
 			break
 		}
@@ -382,6 +391,7 @@ async function dispatch(args) {
    result=await ad.focus(null,{windowId:args.windowId,headed:true,mcp:true,timeoutMs:runTimeout})
    if(result.ok&&result.data?.focused?.id!==args.windowId)
     return reject(action,'WINDOW_CHANGED','焦点回执与目标窗口不符，已停止。')
+   if(result.ok) animator.settleWindow(result.data?.focused?.id)
    break
   case 'screenshot': {
 			const path = String(args.text || args.target || '').trim()
@@ -636,34 +646,53 @@ export function guardedDispatch({strict=false, execute=dispatch, now=()=>perform
 				if(!previous || now()-previous.at>30000 ||
 					(args.windowId && previous.id!==args.windowId) ||
 					(args.app && normalize(args.app)!==normalize(previous.app)) ||
-					(key ? !(args.app||args.windowId) : !previous.refs.has(ref)))return stale(action)
-				const list=await windows(previous.app,{timeoutMs:3000})
-				const rows=Array.isArray(list.data)?list.data:list.data?.windows
-				const current=Array.isArray(rows)&&rows.find(w=>w.id===previous.id)
-				if(!list.ok || !current || current.accessible===false || current.visible===false ||
+					(!key && !previous.refs.has(ref)))return stale(action)
+				// Reuse a just-verified (app, window) binding for rapid consecutive steps.
+				// Re-listing every window before type/key cost 2-4s per step here; the
+				// engine still validates the ref/foreground at delivery, and any failure
+				// clears the view, so skipping only the redundant pre-check is safe.
+				const fresh=!strict && previous.verifiedAt && now()-previous.verifiedAt<3000
+				if(!fresh){
+				 const list=await windows(previous.app,{timeoutMs:3000})
+				 const rows=Array.isArray(list.data)?list.data:list.data?.windows
+				 const current=Array.isArray(rows)&&rows.find(w=>w.id===previous.id)
+				 if(!list.ok || !current || current.accessible===false || current.visible===false ||
 					normalize(current.app_name)!==normalize(previous.app) ||
 					(key && (!current.is_focused||current.minimized)) || now()-previous.at>30000)return stale(action)
-				if(key&&!args.app&&assistantWindow(current.app_name))
+				 previous.verifiedAt=now()
+				}
+				if(key&&!args.app&&assistantWindow(previous.app))
      return reject(action,'TARGET_REQUIRED','操作助手或宿主必须明确指定 app。')
     if(key)args={...args,windowId:previous.id,app:previous.app}
 				if(!strict && !key)view=previous
 			}
 			if(ad.cancelled())return reject(action,'CANCELLED','操作已取消')
-			const result=await execute({...args,strict})
+			let result
+			// 单文本控件的窗口（如记事本）：最新 snapshot 的唯一编辑框就是目标且窗口刚验证过时，
+			// 直接发 Unicode 按键（helper 会校验前台进程名），省掉 agent-desktop 数秒的往返；失败回退。
+			const fastRef=resolveRef(args).ref
+			if(!strict&&action==='type'&&previous?.editRefs?.size===1&&previous.editRefs.has(fastRef)&&now()-(previous.verifiedAt||0)<3000){
+			 const t0=process.hrtime.bigint()
+			 const fast=await fastTypeText(String(args.text??''),{expect:previous.app})
+			 if(fast?.ok)result={ok:true,action:'type',output:{ref:fastRef,delivery:'delivered_verified'},error:null,elapsedMs:Number(process.hrtime.bigint()-t0)/1e6}
+			}
+			if(!result)result=await execute({...args,strict})
 			if(action==='snapshot' && result.ok){
 				const o=result.output
 				if(!o?.windowId || !o.app || !o.snapshotId ||
 					(args.windowId && o.windowId!==args.windowId) ||
 					(args.app && normalize(args.app)!==normalize(o.app)))return stale(action)
-				const refs=new Set(o.nodes.map(n=>n.ref).filter(ref=>ref.startsWith('@'+o.snapshotId+':')))
-				view={at:now(),app:o.app,id:o.windowId,refs,labels:new Map(o.nodes.map(n=>[n.ref,n.name]))}
+			const refs=new Set(o.nodes.map(n=>n.ref).filter(ref=>ref.startsWith('@'+o.snapshotId+':')))
+			const editRefs=new Set(o.nodes.filter(n=>/^(?:textfield|edit)$/i.test(String(n.role||''))).map(n=>n.ref))
+			view={at:now(),verifiedAt:now(),app:o.app,id:o.windowId,refs,editRefs,labels:new Map(o.nodes.map(n=>[n.ref,n.name]))}
 			}
 			if(!strict && action==='find' && result.ok){
 				const o=result.output
 				if(o.windowId && (o.app||args.app) && o.ref)
-					view={at:now(),app:o.app||args.app,id:o.windowId,refs:new Set([o.ref]),labels:new Map([[o.ref,o.match?.name]])}
+					view={at:now(),verifiedAt:now(),app:o.app||args.app,id:o.windowId,refs:new Set([o.ref]),labels:new Map([[o.ref,o.match?.name]])}
 			}
 			if(!result.ok)view=null
+			else if(previous)previous.verifiedAt=now()
 			return result
 		} finally { occupied=false }
 	}
@@ -712,6 +741,7 @@ function buildTool(strict,ctx) {
 	const perform=failureGate(async(args,context)=>measure(await guarded(args,context)))
  ctx.on?.('session/event',(_session,event)=>{
   if(event?.type==='turn/start'){perform.reset();visual.reset()}
+  if(event?.type==='turn/end')animator.clear()
  })
  const spec = {
 		name: TOOL_NAME,
@@ -837,6 +867,7 @@ export function apply(ctx) {
 	if (!ctx?.tools || typeof ctx.tools.register !== 'function') {
 		throw new Error('skydive-desktop 需要 tools 服务（inject: [\'tools\']）')
 	}
+	animator.prime()
 	const strict=process.env.SKYDIVE_RECHECK==='1'
 	const dispose = ctx.tools.register(buildTool(strict,ctx))
 	if(strict && process.send)process.stderr.write('SKYDIVE_EVENT '+JSON.stringify({ready:true,guard:true})+'\n')
@@ -846,6 +877,7 @@ export function apply(ctx) {
 			ctx.on('dispose', dispose)
 		} catch {}
 	}
+	try{ctx.on('dispose',()=>{try{animator.shutdown()}catch{}})}catch{}
 }
 
 export default {name, inject, apply}

@@ -91,9 +91,10 @@ function request(command,args={},timeoutMs=800){
 
 /** Warm the worker during plugin startup so the first real command skips .NET startup. */
 export async function warmFastDesktop(){
- const ping=await request('ping',{},3000)
+ // 慢机上首次启动 .NET helper 可能接近 4 秒；3 秒超时会杀掉刚启动的 worker，导致首个真正请求又冷启动。
+ const ping=await request('ping',{},8000)
  if(!ping?.ok)return false
- const probe=await request('running',{},1200)
+ const probe=await request('running',{},3000)
  return !!probe?.ok
 }
 export function stopFastDesktop(){if(worker)failWorker(worker)}
@@ -130,7 +131,7 @@ export async function fastListApps(app,options={}){
 /** Only this post-dispatch path may inspect non-windowed processes. */
 export async function probeLaunch(target,{pid,instance,full,signal,activate=false,restoreHidden=false}={}){
  if(!enabled()||typeof target!=='string'||!isAbsolute(target)||!target.toLowerCase().endsWith('.exe'))return null
- const result=await request('probe',{app:target,pid:Number.isInteger(pid)&&pid>0?pid:0,instance:String(instance||''),full:!!full,activate,restoreHidden,signal},1200)
+ const result=await request('probe',{app:target,pid:Number.isInteger(pid)&&pid>0?pid:0,instance:String(instance||''),full:!!full,activate,restoreHidden,signal},2200)
  if(result?.cancelled)return {state:'cancelled'}
  return result?.ok&&['window','running','unknown'].includes(result.data?.state)?result.data:null
 }
@@ -158,4 +159,14 @@ export async function fastLaunch(app,options={}){
   if(result?.transport)return {ok:false,command:'launch',data:{dispatched:null},error:result.error,uncertain:!result.cancelled}
  }
  return slowLaunch(app,options)
+}
+
+/** Type single-line Unicode text into the foreground app, only when its process name matches `expect`. */
+export async function fastTypeText(text,{expect,signal}={}){
+ if(typeof text!=='string'||!text||text.length>400||/[\r\n\t\0]/.test(text)||!expect||!enabled())return null
+ // helper 在 SDK 子进程里可能是冷启动（慢机约 2–3 秒），超时放宽到 5 秒；失败仍回退原路径。
+ const result=await request('typeText',{text,expect:String(expect),signal},5000)
+ if(result?.ok)return {ok:true,data:result.data}
+ if(result?.cancelled)return {ok:false,cancelled:true,error:result.error}
+ return {ok:false,error:result?.error||{code:'TYPE_FAILED'}}
 }

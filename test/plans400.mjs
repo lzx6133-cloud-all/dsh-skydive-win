@@ -16,11 +16,24 @@ test('voice aliases resolve only an entire unique local command',()=>{
  }
  assert.equal(resolve('切换到B站').focusOnly,true)
  assert.equal(resolve('打开B站').focusOnly,false)
- for(const q of ['不打开B站','打开B站吗','打开B站并搜索','打开B站\n再点播放','打开B站.exe','打开B站&&calc','打开B站再关闭','启动B站，给我付款','打开B站?','打开B','启动B站/..','切换到B站或微信'])assert.equal(resolve(q),undefined,q)
+ for(const q of ['不打开B站','打开B站吗','打开B站\n再点播放','打开B站.exe','打开B站&&calc','启动B站，给我付款','打开B站?','打开B','启动B站/..','切换到B站或微信'])assert.equal(resolve(q),undefined,q)
+ // 复合指令只本地发射应用，剩余步骤交模型接力
+ assert.equal(resolve('打开B站并搜索').entry.target,entry.target)
+ assert.equal(resolve('打开B站并搜索').remainder,'搜索')
+ assert.equal(resolve('打开B站再关闭').remainder,'关闭')
  for(const row of [{...entry,name:'B站',target:'D:\\B.exe'},{...entry,target:'D:\\other.exe'}])assert.equal(resolve('打开B站',[entry,row]),undefined)
  for(const target of ['app.exe','\\\\server\\bili.exe','C:\\setup.msi','C:\\uninstall.exe','C:\\a.exe:stream.exe'])assert.equal(resolve('打开B站',[{...entry,target}]),undefined)
  assert.equal(resolve('打开B站',[{...entry,launch:'store'}]),undefined)
  assert.equal(planOpen('打开B站',[entry],()=>({target:'D:\\other.exe'})),undefined)
+})
+test('notepad compound typing stays local only for pure single-line input',()=>{
+ const note={name:'记事本',target:'C:\\Windows\\system32\\notepad.exe',source:'desktop'}
+ const local=q=>planOpen(q,[note],noMemory)
+ assert.deepEqual(local('打开记事本并输入你好').typing,{text:'你好'})
+ assert.equal(local('打开记事本并输入你好').remainder,undefined)
+ assert.equal(local('打开记事本并输入"Hello World"').typing.text,'Hello World')
+ assert.equal(local('打开记事本并输入你好并保存').typing,undefined)
+ assert.equal(local('打开记事本并输入你好并保存').remainder,'输入你好并保存')
 })
 test('deterministic navigation never accepts arbitrary labels or multiple intents',()=>{
  assert.ok(navigation('请点击下一页。'))

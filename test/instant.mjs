@@ -42,7 +42,7 @@ test('Store never focuses Explorer and fallback carries the selected AppID',asyn
 })
 
 test('lost search acknowledgement or cancellation never triggers a fallback launch',async()=>{
- const entry={name:'NoReplay',source:'start-menu',target:'C:\\Apps\\NoReplay.exe'}
+ const entry={name:'NoReplay',source:'store',launch:'store',appId:'Example.Test!App',target:'C:\\Windows\\explorer.exe'}
  const h=stub()
  h.api.startSearch=async()=>{throw Error('lost reply')}
  assert.equal((await openApp(entry.name,h.api,entry)).uncertain,true)
@@ -254,11 +254,11 @@ test('桌面快捷方式始终直接启动，不进入 Windows 搜索',async()=>
  }
  const out=await openApp('DeskDemo',api,{name:'DeskDemo',target:'C:\\Apps\\DeskDemo.exe',source:'desktop'})
  assert.equal(out.ok,true)
- assert.equal(out.via,undefined)
+ assert.equal(out.via,'direct')
  assert.deepEqual(calls,['list','launch'])
 })
 
-test('开始菜单与商店应用优先调用 Windows 搜索，并在派发后实时验证、记住成功应用',async()=>{
+test('开始菜单普通应用直接启动并验证；商店应用仍走 Windows 搜索',async()=>{
  forgetApp('StartDemo')
  let activation
  const calls=[]
@@ -271,11 +271,11 @@ test('开始菜单与商店应用优先调用 Windows 搜索，并在派发后�
  }
  const out=await openApp('StartDemo',api,{name:'StartDemo',target:'C:\\Apps\\StartDemo.exe',source:'start-menu'})
  assert.equal(out.ok,true)
- assert.equal(out.via,'start-search')
+ assert.equal(out.via,'direct')
  assert.equal(out.verified,true)
  assert.equal(activation,true)
- assert.deepEqual(calls.map(c=>Array.isArray(c)?c[0]:c),['list','search','verify'])
- assert.equal(calls.some(c=>c==='launch'),false)
+ assert.deepEqual(calls.map(c=>Array.isArray(c)?c[0]:c),['list','launch','verify'])
+ assert.equal(calls.some(c=>Array.isArray(c)&&c[0]==='search'),false)
  assert.equal(instantReply('StartDemo',out),'已打开StartDemo。')
  // The verified process is cached; the next request focuses it without search.
  api.focus=async name=>{calls.push(['focus',name]);return ok({foreground:true})}
@@ -298,12 +298,13 @@ test('搜索不确定时不重复启动；搜索未派发或应用不在开始�
   launch:async()=>{launched++;return ok({app:'UncertainDemo.exe'})},
   verify:async()=>({state:'window',foreground:true,app:'UncertainDemo.exe'})
  }
- const uncertain=await openApp('UncertainDemo',{...base,startSearch:async()=>({ok:false,uncertain:true,error:{code:'START_SEARCH_UNCONFIRMED'}})},{name:'UncertainDemo',target:'C:\\Apps\\UncertainDemo.exe',source:'start-menu'})
+  const storeEntry={name:'UncertainStore',target:'C:\\Windows\\explorer.exe',source:'store',launch:'store',appId:'Example.Test!App'}
+  const uncertain=await openApp('UncertainDemo',{...base,startSearch:async()=>({ok:false,uncertain:true,error:{code:'START_SEARCH_UNCONFIRMED'}})},storeEntry)
  assert.equal(uncertain.ok,true)
  assert.equal(uncertain.uncertain,true)
  assert.equal(launched,0)
  assert.equal(instantReply('UncertainDemo',uncertain),'已请求启动「UncertainDemo」，暂时无法确认是否打开。')
- const fallback=await openApp('UncertainDemo',{...base,startSearch:async()=>({ok:false,uncertain:false,error:{code:'START_UI_UNAVAILABLE'}})},{name:'UncertainDemo',target:'C:\\Apps\\UncertainDemo.exe',source:'start-menu'})
+  const fallback=await openApp('UncertainDemo',{...base,startSearch:async()=>({ok:false,uncertain:false,error:{code:'START_UI_UNAVAILABLE'}})},storeEntry)
  assert.equal(fallback.ok,true)
  assert.equal(fallback.via,undefined)
  assert.equal(launched,1)

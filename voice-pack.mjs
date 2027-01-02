@@ -4,7 +4,7 @@
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { createReadStream, createWriteStream } from 'node:fs'
-import { access, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { access, mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { home as dshHome } from './home.mjs'
@@ -175,6 +175,9 @@ async function writeProgress(privateDir, state, done, total, label) {
  * @returns {Promise<{status: 'present'|'downloaded'|'failed', detail?: string}>}
  */
 export async function ensureVoicePack(root, options = {}) {
+  // tar.exe refuses to extract through a symlinked root (link: installs), so
+  // resolve the plugin directory to its real path once before using it.
+  try { root = await realpath(root) } catch {}
   const pack = { ...VOICE_PACK, ...options }
   const log = (line) => logLine(pack.log, `[${new Date().toISOString()}] ${line}`)
   const python = join(root, 'voice', 'runtime', 'python.exe')

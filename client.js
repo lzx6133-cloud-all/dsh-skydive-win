@@ -133,6 +133,30 @@ window.__ModuleLoader__.load({
     const client=crypto.randomUUID()
     // 空闲不再用固定 2500ms 轮询：状态由主进程推送，轮询只在推送失联时兜底。
     const IDLE_MS=4000,BUSY_MS=2500
+    // The float always prefers DeepSeek. With split main views, pick a main
+    // view that is currently on a DeepSeek model; if none is, fall back to the
+    // profile's default model (kept in hostDefault) instead of failing.
+    let hostDefault=null
+    const isDeepSeek=m=>!!m&&(/deepseek/i.test(String(m.provider||''))||/deepseek/i.test(String(m.model||'')))
+    const modelScore=m=>{
+      let score=0
+      const provider=String(m?.provider||''),model=String(m?.model||'')
+      if(/deepseek-account/i.test(provider))score+=8
+      else if(/deepseek-official|^deepseek$/i.test(provider))score+=4
+      if(/^deepseek-flash$/i.test(model))score+=4
+      else if(/flash/i.test(model))score+=2
+      return score
+    }
+    const deepSeekFromCatalog=()=>{
+      try{
+        const groups=ctx.modelDirectories.catalogState?.getSnapshot?.()?.value?.groups||[]
+        const all=[]
+        for(const group of groups)for(const model of(group.models||[]))all.push({provider:group.id,model:model.id})
+        const deep=all.filter(isDeepSeek)
+        deep.sort((a,b)=>modelScore(b)-modelScore(a))
+        return deep[0]||null
+      }catch{return null}
+    }
     // The host owns the preference and its revision. Keeping "loading/error"
     // distinct from a confirmed follow-main state prevents silent fallback when
     // model-get fails. All sidebar windows watch the same host store.
@@ -162,11 +186,25 @@ window.__ModuleLoader__.load({
       try{
         const rows=Object.values(sessions.list.getSnapshot().byId).filter(r=>r.retainedBy?.mainView>0)
         if(rows.length===0)return null
-        if(rows.length!==1)return undefined
-        const dir=ctx.modelDirectories.directoryFor(rows[0].id).store.getSnapshot()
-        if(dir.pending||dir.status==="selecting")return undefined
-        const current=dir.current
-        if(current)return {cwd:rows[0].cwd,model:current.model,provider:current.provider,reasoningEffort:current.reasoningEffort,accountId:current.accountId}
+        const candidates=[]
+        for(const row of rows){
+          try{
+            const dir=ctx.modelDirectories.directoryFor(row.id).store.getSnapshot()
+            if(dir.pending||dir.status==="selecting")continue
+            const current=dir.current
+            if(current&&current.provider&&current.model)candidates.push({cwd:row.cwd,model:current.model,provider:current.provider,reasoningEffort:current.reasoningEffort,accountId:current.accountId})
+          }catch{}
+        }
+        const deep=candidates.filter(isDeepSeek)
+        deep.sort((a,b)=>modelScore(b)-modelScore(a))
+        if(deep.length)return deep[0]
+        if(isDeepSeek(hostDefault)){
+          return {cwd:candidates[0]?.cwd??rows[0]?.cwd,model:hostDefault.model,provider:hostDefault.provider,reasoningEffort:hostDefault.reasoningEffort,accountId:hostDefault.accountId}
+        }
+        if(candidates.length)return candidates[0]
+        const fallback=deepSeekFromCatalog()
+        if(fallback)return {cwd:rows[0]?.cwd,provider:fallback.provider,model:fallback.model}
+        return undefined
       }catch{}
     }
     const selectedModel=()=>{
@@ -245,6 +283,7 @@ window.__ModuleLoader__.load({
       if(polling)return
       polling=true
       try{
+        if(!hostDefault)try{const d=await call('panel',{op:'default-model'});if(d&&d.choice)hostDefault=d.choice}catch{}
         const model=selectedModel()
         // 预热不占关键路径：30 秒内只发一次，且不 await，别挡住 wait 的挂起。
         if(model!==undefined&&Date.now()-warmedAt>30000){
@@ -256,6 +295,7 @@ window.__ModuleLoader__.load({
           if(!info.active){media(false);break}
           apply(info)
           if(info.ticket){
+            if(!hostDefault)try{const d=await call('panel',{op:'default-model'});if(d&&d.choice)hostDefault=d.choice}catch{}
             const model=selectedModel()
             await call('panel',{op:'selection',ticket:info.ticket,model,unavailable:model===undefined})
           }

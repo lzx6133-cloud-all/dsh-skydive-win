@@ -167,14 +167,15 @@ partial class PanelApp {
   mark.Text=icon=="click"?"\uE7C9":icon=="screen"?"\uE770":icon=="tool"?"\uE90F":busy?"\uE895":"\uE73E";
   if(entry!=null)UI<FrameworkElement>("Pulse").BeginAnimation(UIElement.OpacityProperty,new DoubleAnimation(0.85,0,TimeSpan.FromMilliseconds(650)));
   string label=S(m,"status");
-  if(entry!=null&&token==""&&busy&&!label.StartsWith("需要"))label="第 "+S(entry,"step")+" 步 · "+S(entry,"label");
+  if(entry!=null&&token==""&&busy&&!label.StartsWith("需要"))label=S(entry,"label");
+  string money=turnCost>0.00005?" · ≈¥"+turnCost.ToString("0.0000",System.Globalization.CultureInfo.InvariantCulture):"";
   if(autoWaiting)State("已暂停 · 静止后继续");
-  else if(paused||busy||phase=="error")State(label);
+  else if(paused||busy||phase=="error")State(label+money);
   else if(!listening&&key=="")State(input.Text!=""&&draftSid!=sid?"操作已重置 · 发送前请核对":label);
   if(wasBusy&&!busy){
    if(true.Equals(Get(m,"finished"))){
     if(Speak(answer))return;
-    State("已回复"+(S(m,"steps")=="0"?"":" · "+S(m,"steps")+" 次工具调用"));toast.Start();
+    State("已回复"+(S(m,"steps")=="0"?"":" · "+S(m,"steps")+" 步")+money);toast.Start();
    }else if(continuous){EndConversation();State(label);}
   }
   SyncVoice();ListenNext();

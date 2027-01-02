@@ -2,6 +2,9 @@
 // 这样主进程支持的账号、OAuth、自定义网关和第三方 provider 插件都能直接复用，
 // 不需要在插件里维护 provider 白名单，也不需要复制密钥或配置。
 export const HOST_BRIDGE_PROVIDER='skydive-host'
+import {appendFileSync} from 'node:fs'
+const BLOG=(process.env.USERPROFILE||'.')+'/.dsh/skydive-bridge.log'
+function blog(...parts){try{if(process.env.SKYDIVE_DEBUG!=='1')return;appendFileSync(BLOG,new Date().toISOString()+' '+parts.join(' ')+'\n')}catch{}}
 
 function abortError(){
  const error=new Error('模型请求已取消')
@@ -94,10 +97,13 @@ export function createHostBridge({provider=HOST_BRIDGE_PROVIDER,send}={}){
   imageRequestTarget(_route,_model,image){return {width:image.width,height:image.height,maxImageBytes:image.bytes,imageTargetBytes:image.bytes}},
   listModels(){return Promise.resolve([])},
   async prepareCall(route,model,signal){
+   blog('prepareCall.start',String(route),String(model))
    const info=await this.resolveModel(route,model,signal)
+   blog('prepareCall.resolved',String(info?.id||''),String(info?.provider||''))
    return {model:info,stream:options=>this.stream(options)}
   },
   async resolveModel(route,model,signal){
+   blog('resolveModel.start',String(route),String(model))
    if(disposed)throw new Error('主窗口连接已断开')
    if(signal?.aborted)throw abortError()
    const id='resolve-'+(++seq),record={kind:'resolve',id,cancelled:false}
@@ -124,6 +130,7 @@ export function createHostBridge({provider=HOST_BRIDGE_PROVIDER,send}={}){
    })
   },
   async *stream(options){
+   blog('stream.enter')
    if(disposed)throw new Error('主窗口连接已断开')
    const {signal}=options||{}
    if(signal?.aborted)throw abortError()
@@ -133,7 +140,7 @@ export function createHostBridge({provider=HOST_BRIDGE_PROVIDER,send}={}){
    const abort=()=>{queue.fail(abortError());sendCancel(record)}
    record.cleanup=()=>signal?.removeEventListener('abort',abort)
    signal?.addEventListener('abort',abort,{once:true})
-   try{emit({op:'llm-start',id,options:wireOptions(options)})}
+   try{emit({op:'llm-start',id,options:wireOptions(options)});blog('stream.emitted',id)}
    catch(error){pending.delete(id);record.cleanup();throw error}
    try{
     while(true){
@@ -152,6 +159,7 @@ export function createHostBridge({provider=HOST_BRIDGE_PROVIDER,send}={}){
   provider,
   adapter,
   handleMessage(message){
+   blog('handleMessage',String(message?.op||''))
    if(!message||typeof message!=='object'||!String(message.op||'').startsWith('llm-'))return false
    const record=pending.get(message.id)
    if(!record)return true
@@ -203,6 +211,7 @@ export async function proxyLLMResolve(llm,provider,model,id,signal,emit,route=HO
   const info=await llm.resolveModelInfo(provider,model,signal)
   emit({op:'llm-result',id,ok:true,result:{...info,provider:route,id:model}})
  }catch(error){
+  blog('resolve.error',String(error?.message||error).slice(0,160))
   emit({op:'llm-result',id,ok:false,error:errorPayload(error)})
  }
 }

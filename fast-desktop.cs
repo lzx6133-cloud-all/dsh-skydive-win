@@ -545,6 +545,32 @@ internal static class FastDesktop {
         } catch (Exception error) { return Fail("LAUNCH_FAILED", error.Message); }
     }
 
+    // Whitespace/newline-free Unicode text into the foreground process, guarded by an exact
+    // foreground image-name match. Zero clipboard use; caller already verified the launch.
+    private static Dictionary<string, object> TypeText(Dictionary<string, object> request) {
+        string text = Convert.ToString(request.ContainsKey("text") ? request["text"] : "");
+        string expect = Convert.ToString(request.ContainsKey("expect") ? request["expect"] : "").Trim();
+        if (string.IsNullOrEmpty(text) || text.Length > 400 || text.IndexOfAny(new[] { '\r', '\n', '\t', '\0' }) >= 0)
+            return Fail("BAD_TEXT", "expected single-line text up to 400 chars");
+        string want = Path.GetFileNameWithoutExtension(expect).ToLowerInvariant();
+        if (string.IsNullOrEmpty(want)) return Fail("EXPECT_REQUIRED", "foreground process guard required");
+        string foreground = ForegroundProcess().ToLowerInvariant();
+        if (foreground != want) return Fail("FOREGROUND_MISMATCH", "foreground=" + foreground + " expected=" + want);
+        var typing = new List<INPUT>();
+        foreach (char ch in text) {
+            typing.Add(KeyInput(0, ch, KeyUnicode));
+            typing.Add(KeyInput(0, ch, KeyUnicode | KeyUp));
+        }
+        if (!SendKeys(typing)) return Fail("INPUT_UNAVAILABLE", "Windows keyboard input unavailable");
+        var data = new Dictionary<string, object>();
+        data["chars"] = text.Length;
+        data["app"] = foreground;
+        var result = new Dictionary<string, object>();
+        result["ok"] = true;
+        result["data"] = data;
+        return result;
+    }
+
     public static int Main() {
         Console.InputEncoding = new UTF8Encoding(false);
         Console.OutputEncoding = new UTF8Encoding(false);
@@ -582,6 +608,8 @@ internal static class FastDesktop {
                             Convert.ToString(request.ContainsKey("cwd") ? request["cwd"] : ""));
                     } else if (command == "startSearch") {
                         response = StartSearch(request);
+                    } else if (command == "typeText") {
+                        response = TypeText(request);
                     } else {
                         response = Fail("UNSUPPORTED", "unknown command");
                     }

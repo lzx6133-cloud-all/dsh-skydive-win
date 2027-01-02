@@ -224,7 +224,7 @@ export async function chooseApplication(llm,route,candidates,text,signal){
 // A read-only probe can stop at a stable PID. For an explicit open request,
 // wait for a usable window and confirm the foreground before claiming success.
 const VERIFY_WAITS=[5,8,12,16,24,32,48,64,96,128,160,200,250,300,350,400,450,500]
-export async function verifyLaunch(entry,api,{opened,signal,activate=false,attempts=96,interval=null,now=()=>performance.now(),wait=sleep}={}){
+export async function verifyLaunch(entry,api,{opened,signal,activate=false,attempts=96,interval=null,now=()=>performance.now(),wait=sleep,fast=false}={}){
  const target=String(entry.target||'')
  const exe=basename(target).replace(/\.exe$/i,'').toLowerCase()
  if(!exe||entry.launch==='store')return {state:'unknown'}
@@ -234,7 +234,9 @@ export async function verifyLaunch(entry,api,{opened,signal,activate=false,attem
  // A stable process earns a sliding window to finish booting. Keep short
  // deadlines for failed dispatches, and never reset the overall deadline.
  const limit=18000
- const initial=launcher||(!pid&&activate)?5500:1800
+  // 快速通道已确认进程被 CreateProcess 拉起，首轮确认不必等 5.5 秒；
+  // 慢启动的启动器仍保留原来的 5.5 秒预算。
+  const initial=launcher||(!pid&&activate&&!fast)?5500:1800
  let budget=initial,focusAttempts=0,lastFocus=-Infinity
  let lastScan=-Infinity,aliveSince=0,observedPid=null
  let native=typeof api.probe==='function'

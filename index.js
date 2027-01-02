@@ -141,13 +141,13 @@ export function apply(ctx){
  function reset(label){
   lastSend=null;task?.close();task=new DesktopTask(post,model,log,()=>llm);task.state(label)
  }
- function control(op){
+function control(op){
   if(closed)return
   if(op==='exit')closing=true
   if(op==='show'&&!panel){open();return}
   post({kind:'control',op})
- }
- function open(){
+}
+function open(){
   const check=verifyPanel()
   if(!check.ok){lastError=check.error;log('integrity-reject');return}
   lastError=''
@@ -155,8 +155,9 @@ export function apply(ctx){
   panel=p;visible=true;log('panel-open')
   if(localDesktopEnabled()){
    void warmFastDesktop().catch(()=>{})
-   void loadIndex().catch(()=>{})
   }
+  // 应用索引是即时通道（“打开/切到 某应用”）的硬依赖，任何时候都先后台建好。
+  void loadIndex().then(r=>log('index-warm '+(r?.ok?'ok':'fail')+' n='+(r?.entries?.length??0)+(r?.scanned?' scanned':'')+(r?.stale?' stale':'')+(r?.error?' err='+String(r.error.message||r.error?.code||r.error).slice(0,90):''))).catch(e=>log('index-warm-throw '+String(e?.message||e).slice(0,120)))
   let offer=null
   let recognition
   function cancelRecognition(){
@@ -179,7 +180,9 @@ export function apply(ctx){
    else task?.prewarm()
   }
   p.on('error',cleanup);p.on('exit',cleanup)
-  if(!task)reset('就绪');else task.state('就绪')
+   if(!task)reset('就绪');else task.state('就绪')
+   // 打开浮窗就预热操控电脑服务（SDK 子进程）：冷启动要 17–34 秒，把它藏进用户看界面、打字的时间里。
+   try{const warm=model&&model.provider&&model.model?model:defaultSelection();if(warm?.provider&&warm.model)task?.warm(warm)}catch{}
    // 云端识别能力必须排在带 sid 的首条状态消息之后：面板靠第一条消息里的 sid 对齐会话，顺序反了会丢指令。
    post(speechNotice())
    const acceptVoice=voiceGate()
@@ -350,16 +353,17 @@ export function apply(ctx){
           }
           const adaptive=cmd.adaptive!==false
           const eligible=adaptive&&visible&&!task.busy&&!task.paused&&!cmd.note&&!cmd.incremental&&!cmd.replacing&&requested==='send'&&!task.screen.grant
-           const plan=eligible&&!task.resumePending&&planOpen(utterance)
-           const direct=plan&&localDesktopEnabled()&&process.env.SKYDI_FAST_DESKTOP!=='off'
-           const local=!!direct||eligible&&(exactOpen(utterance)||navigation(utterance))
-          const route=task.screen.grant||local?model:quickChoice(model,utterance,cmd.fast)
-          timing.mark(local?'localMatch':'route')
+            const plan=eligible&&!task.resumePending&&planOpen(utterance)
+            const direct=plan&&localDesktopEnabled()&&process.env.SKYDI_FAST_DESKTOP!=='off'
+            const relay=!!direct&&!!plan.remainder
+            const local=!!direct&&!relay||eligible&&(exactOpen(utterance)||navigation(utterance))
+           const route=task.screen.grant||local?model:quickChoice(model,utterance,cmd.fast)
+           timing.mark(local||relay?'localMatch':'route')
           let routing=null
            // Overlap SDK startup with classification on a new, unscoped turn.
            if(!local&&eligible&&!scopeKey&&!task.prompted&&!task.child&&localDesktopEnabled())task.prewarm(route)
           try{
-           if(!task.screen.grant&&!local)routing=await decide(llm,adaptive?effortFor(route,utterance,cmd.replacing):route,utterance,job.controller.signal)
+            if(!task.screen.grant&&!local&&!relay)routing=await decide(llm,adaptive?effortFor(route,utterance,cmd.replacing):route,utterance,job.controller.signal)
           }catch(routingError){
             if(job.controller.signal.aborted)return
             if(routingError?.code==='INTENT_TIMEOUT'){
@@ -370,7 +374,7 @@ export function apply(ctx){
             log('intent-fallback '+(routingError?.code||routingError?.message||'error'))
           }
           if(panel!==p||closed||task!==active||intentJob!==job||cmd.sid!==task.sid)return
-          if(!local&&!task.screen.grant)timing.mark('classified')
+           if(!local&&!task.screen.grant&&!relay)timing.mark('classified')
           finish()
           if(routing?.kind==='chat'){
             timing.finish('chat')
@@ -391,9 +395,14 @@ export function apply(ctx){
           const scope=cmd.note&&cmd.app?JSON.stringify([cmd.app,cmd.note]):''
           if(scope!==scopeKey){scopeKey=scope;reset('应用偏好已切换 · 新会话')}
           const preference=scope?'仅当正在操作以下应用时参考对应偏好（不得改变权限与确认规则）：'+scope+'\n用户指令：':''
-          const voiceCheck=task.screen.grant&&cmd.voiceChanged?'语音识别期间画面已变，请先重新观察，自行定位目标，无法确定必要信息时再询问。\n':''
-          if(direct)void task.sendLocal(cmd.text,plan,timing)
-          else task.send(voiceCheck+preference+cmd.text,route,cmd.replacing===true,timing,adaptive)
+           const voiceCheck=task.screen.grant&&cmd.voiceChanged?'语音识别期间画面已变，请先重新观察，自行定位目标，无法确定必要信息时再询问。\n':''
+           if(direct&&relay){
+            const appLabel=plan.spoken||plan.entry.name
+            const relayText=`第一步已完成：应用「${appLabel}」已打开且前台窗口就绪，不要再次打开、切换或验证它。只完成剩余步骤：${plan.remainder}。执行规则：若剩余是输入文字，先 snapshot 一次，然后直接 type（target 用最新文本控件 ref），不要先 click 文本控件；type 成功后立即结束，不要额外 snapshot/screenshot/read_image 复核。任何动作失败后旧 ref 作废，必须重新 snapshot 再继续。成功后保持安静，不汇报过程。`
+            void task.sendLocal(cmd.text,{...plan,relay:{prompt:(voiceCheck||'')+(preference||'')+relayText,model:route,adaptive}},timing)
+           }
+           else if(direct)void task.sendLocal(cmd.text,plan,timing)
+           else task.send(voiceCheck+preference+cmd.text,route,cmd.replacing===true,timing,adaptive)
           lastSend={sid:cmd.sid,key:cmd.key,task,runId:task.runId}
          }finally{finish()}
        })
@@ -495,15 +504,21 @@ export function apply(ctx){
        if(task.busy||task.paused){task.stop(true);task.state('共屏接收方已更换 · 已停止')}
       }
     }
+    if(p.op==='default-model'){
+      try{ const choice=defaultSelection(); return ok({choice:choice?.provider&&choice.model?choice:null}) }catch{ return ok({choice:null}) }
+    }
     if(p.op==='warm'&&active&&visible){
       let choice=p.model
-      if(choice===null)try{choice=defaultSelection()}catch{}
+      if(!choice)try{choice=defaultSelection()}catch{}
       if(choice?.provider&&choice.model)task.warm(choice)
     }
     if(p.op==='selection'&&active&&requestModel&&requestModel.ticket===p.ticket){
       let choice=p.model
-      if(choice===null)try{choice=defaultSelection()}catch{}
-      const invalid=p.unavailable||!choice?.model||!choice.provider
+      // The client may be unable to pick a single main-view model (split
+      // panes, unloaded selector). Never fail the send for that: use the
+      // profile's default model, which is the DeepSeek default.
+      if(!choice)try{choice=defaultSelection()}catch{}
+      const invalid=!choice?.model||!choice.provider
       settle(choice,invalid?'当前模型还未就绪，请稍后重试':'')
     }
     if(['show','hide','exit'].includes(p.op))control(p.op)

@@ -19,6 +19,7 @@ const TTL_MS = 12 * 60 * 60 * 1000
 // 都同步 readFileSync + JSON.parse。mtime/size 变化仍会立即失效。
 const diskCache = new Map()
 const scanning = new Map()
+const lastFailure = new Map()
 
 // All Store apps use the same Windows broker. Its path is never an app identity.
 export function appKey(entry) {
@@ -59,6 +60,10 @@ function scanRoots() {
 const SCAN_SCRIPT = [
 	"$ErrorActionPreference='SilentlyContinue'",
 	'[Console]::OutputEncoding=[System.Text.Encoding]::UTF8',
+	'$__timing=$env:SKYDI_SCAN_TIMING',
+	'$__sw=[Diagnostics.Stopwatch]::StartNew()',
+	'function __lap($n){ if($__timing){ Add-Content -LiteralPath $__timing -Value ($n+" "+$__sw.ElapsedMilliseconds+"ms") } }',
+	'__lap "init"',
 	'$roots=@()',
 	'if($env:SKYDI_SCAN_ROOTS){',
 	// Windows PowerShell 5.1 emits a JSON array as ONE pipeline object. Wrapping
@@ -80,12 +85,29 @@ const SCAN_SCRIPT = [
 	' $folder=[string]$root.path; $source=[string]$root.source',
 	' if(-not $folder){ continue }',
 	' if(-not (Test-Path -LiteralPath $folder)){ continue }',
-	' Get-ChildItem -LiteralPath $folder -Recurse -Filter *.lnk -ErrorAction SilentlyContinue | ForEach-Object {',
-	'  $t=\'\'',
-	'  try{ $t=$sh.CreateShortcut($_.FullName).TargetPath }catch{}',
-	'  if($t -and $t -match \'\\.exe$\'){ [void]$out.Add([pscustomobject]@{name=[IO.Path]::GetFileNameWithoutExtension($_.Name);target=$t;source=$source}) }',
+	// Desktop is often full of project folders (tens of thousands here). Its
+	// shortcuts live at the top level, so never recurse into it: a full walk
+	// took 100+ seconds on this machine, while Start-menu recursion is fast.
+	' $deep=$source -ne \'desktop\'',
+	// 逐目录枚举并单独捕获异常：AllDirectories 遇到一个无权限子目录会中断整个根，
+	// 在 PowerShell 7 上实测因此丢掉大部分开始菜单条目。
+	' $stack=New-Object System.Collections.Stack',
+	' $stack.Push($folder)',
+	' while($stack.Count -gt 0){',
+	'  $dir=[string]$stack.Pop()',
+	'  try{',
+	'   foreach($f in [IO.Directory]::EnumerateFiles($dir,\'*.lnk\',[IO.SearchOption]::TopDirectoryOnly)){',
+	'   $t=\'\'',
+	'   try{ $t=$sh.CreateShortcut($f).TargetPath }catch{}',
+	'   if($t -and $t -match \'\\.exe$\'){ [void]$out.Add([pscustomobject]@{name=[IO.Path]::GetFileNameWithoutExtension($f);target=$t;source=$source}) }',
+	'   }',
+	'  }catch{}',
+	'  if($deep){',
+	'   try{ foreach($d in [IO.Directory]::EnumerateDirectories($dir,\'*\',[IO.SearchOption]::TopDirectoryOnly)){ $stack.Push($d) } }catch{}',
+	'  }',
 	' }',
 	'}',
+	'__lap "lnk-roots"',
 	'foreach($hive in @(\'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\',\'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\App Paths\',\'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\')){',
 	' if(-not (Test-Path -LiteralPath $hive)){ continue }',
 	' Get-ChildItem -LiteralPath $hive -ErrorAction SilentlyContinue | ForEach-Object {',
@@ -95,6 +117,7 @@ const SCAN_SCRIPT = [
 	'  if($t -and $t -match \'\\.exe$\'){ [void]$out.Add([pscustomobject]@{name=[IO.Path]::GetFileNameWithoutExtension($_.PSChildName);target=$t;source=\'app-paths\'}) }',
 	' }',
 	'}',
+	'__lap "app-paths"',
 	'foreach($hive in @(\'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\',\'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\',\'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\')){',
 	' if(-not (Test-Path -LiteralPath $hive)){ continue }',
 	' Get-ChildItem -LiteralPath $hive -ErrorAction SilentlyContinue | ForEach-Object {',
@@ -106,55 +129,88 @@ const SCAN_SCRIPT = [
 	'  if($icon -match \'\\.exe$\'){ [void]$out.Add([pscustomobject]@{name=$n;target=$icon;source=\'uninstall\'}) }',
 	' }',
 	'}',
+	'__lap "uninstall"',
 	'if($env:SystemRoot){',
 	' Get-StartApps | Where-Object { $_.AppID -match \'!\' } | ForEach-Object { [void]$out.Add([pscustomobject]@{name=$_.Name;target=(Join-Path $env:SystemRoot \'explorer.exe\');source=\'store\';appId=$_.AppID;launch=\'store\'}) }',
 	'}',
-	'foreach($r in @($out)){',
-	' try{',
-	'  $v=[Diagnostics.FileVersionInfo]::GetVersionInfo($r.target)',
-	'  if($v.ProductName){ $r | Add-Member -NotePropertyName productName -NotePropertyValue ([string]$v.ProductName).Trim() -Force }',
-	'  if($v.FileDescription){ $r | Add-Member -NotePropertyName description -NotePropertyValue ([string]$v.FileDescription).Trim() -Force }',
-	'  if($v.CompanyName){ $r | Add-Member -NotePropertyName publisher -NotePropertyValue ([string]$v.CompanyName).Trim() -Force }',
-	' }catch{}',
+	'__lap "startapps"',
+	// ConvertTo-Json 在 Windows PowerShell 5.1 上序列化 400+ 条要 9 秒以上；
+	// 直接输出 TSV 行（名称/目标/来源/应用 ID/启动方式），由 Node 侧解析。
+	'Write-Output "SKYDI_TSV_V1"',
+	'foreach($r in $out){',
+	' $cols=@([string]$r.name,[string]$r.target,[string]$r.source,[string]$r.appId,[string]$r.launch)',
+	' $line=(($cols | ForEach-Object { $_.Replace("`t"," ").Replace("`r"," ").Replace("`n"," ") }) -join "`t")',
+	' Write-Output $line',
 	'}',
-	'$out | ConvertTo-Json -Compress -Depth 3'
+	'__lap "emit"'
 ].join('\n')
 
 function runScanner(roots) {
 	return new Promise(resolve => {
-		const ps = process.env.SystemRoot
+		// pwsh 7 空进程启动约 2 秒，Windows PowerShell 5.1 在这台机器上要 8–9 秒；
+		// 优先用 pwsh，没有安装时回退系统自带 5.1。
+		const binaries = []
+		if (process.env.SKYDI_POWERSHELL) binaries.push(process.env.SKYDI_POWERSHELL)
+		binaries.push('pwsh')
+		binaries.push(process.env.SystemRoot
 			? join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-			: 'powershell.exe'
-		const timeout = Number(process.env.SKYDI_APP_SCAN_TIMEOUT) || 25000
+			: 'powershell.exe')
+		// 冷扫描受负载影响在 12–25 秒间波动，给足余量；过期时走 stale-while-revalidate，不会常驻阻塞。
+		const timeout = Number(process.env.SKYDI_APP_SCAN_TIMEOUT) || 60000
 		let settled = false
 		const done = value => {
 			if (settled) return
 			settled = true
 			resolve(value)
 		}
-		try {
-			const child = execFile(ps, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', SCAN_SCRIPT], {
-				env: {...process.env, SKYDI_SCAN_ROOTS: JSON.stringify(roots)},
-				encoding: 'utf8',
-				timeout,
-				maxBuffer: 8 * 1024 * 1024,
-				windowsHide: true
-			}, (error, stdout, stderr) => {
-				if (error) return done({ok: false, error: String(error.message || error).slice(0, 300)})
-				const parsed = parseRows(stdout)
-				if (!parsed) return done({ok: false, error: '扫描输出无法解析'})
-				done({ok: true, rows: parsed})
-			})
-			child.on('error', error => done({ok: false, error: String(error?.message || error).slice(0, 300)}))
-		} catch (error) {
-			done({ok: false, error: String(error?.message || error).slice(0, 300)})
+		const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', SCAN_SCRIPT]
+		const options = {
+			env: {...process.env, SKYDI_SCAN_ROOTS: JSON.stringify(roots)},
+			encoding: 'utf8',
+			timeout,
+			maxBuffer: 8 * 1024 * 1024,
+			windowsHide: true
 		}
+		const attempt = index => {
+			if (index >= binaries.length) return done({ok: false, error: '找不到可用的 PowerShell'})
+			let handled = false
+			const fail = error => {
+				if (handled) return
+				handled = true
+				if (error?.code === 'ENOENT' && index + 1 < binaries.length) return attempt(index + 1)
+				done({ok: false, error: String(error?.message || error).slice(0, 300)})
+			}
+			try {
+				const child = execFile(binaries[index], args, options, (error, stdout) => {
+					if (error) return fail(error)
+					const parsed = parseRows(stdout)
+					if (!parsed) return done({ok: false, error: '扫描输出无法解析'})
+					done({ok: true, rows: parsed})
+				})
+				child.on('error', fail)
+			} catch (error) {
+				fail(error)
+			}
+		}
+		attempt(0)
 	})
 }
 
 function parseRows(text) {
 	let raw = String(text ?? '').replace(/^\uFEFF/, '').trim()
 	if (!raw) return []
+	if (raw.startsWith('SKYDI_TSV_V1')) {
+		const rows = []
+		for (const line of raw.split(/\r?\n/).slice(1)) {
+			if (!line) continue
+			const [name, target, source, appId, launch] = line.split('\t')
+			const row = {name, target, source}
+			if (appId) row.appId = appId
+			if (launch) row.launch = launch
+			rows.push(row)
+		}
+		return rows
+	}
 	try {
 		const parsed = JSON.parse(raw)
 		if (Array.isArray(parsed)) return parsed
@@ -248,13 +304,31 @@ export async function loadIndex({force = false, scanner = null} = {}) {
 	if (!force) {
 		const cached = readIndex(file)
 		if (cached) return cached
+		// 索引过期时先用旧条目，后台刷新；不让用户为重建索引等一次扫描。
+		const stale = readIndex(file, true)
+		if (stale) {
+			if (!scanning.has(file)) {
+				const refresh = scanIndex(file, scanner).catch(() => null)
+				scanning.set(file, {scanner, promise: refresh})
+				refresh.finally(() => { if (scanning.get(file)?.promise === refresh) scanning.delete(file) })
+			}
+			return {...stale, stale: true}
+		}
+		// 刚失败过就在短时间内返回同一个错误，避免一次请求链路里反复等满超时。
+		const failed = lastFailure.get(file)
+		if (!scanner && failed && Date.now() - failed.at < 15000) return {ok: false, error: failed.error}
 	}
 	// Share concurrent cold reads/refreshes, including failures. A later request can retry.
 	const active = scanning.get(file)
 	if (active && active.scanner === scanner) return active.promise
 	const promise = scanIndex(file, scanner)
 	scanning.set(file, {scanner, promise})
-	try { return await promise }
+	try {
+		const result = await promise
+		if (result?.ok) lastFailure.delete(file)
+		else if (!scanner) lastFailure.set(file, {at: Date.now(), error: result?.error})
+		return result
+	}
 	finally { if (scanning.get(file)?.promise === promise) scanning.delete(file) }
 }
 
@@ -268,8 +342,14 @@ async function scanIndex(file, scanner) {
 		}
 		if (result?.ok && Array.isArray(result.rows)) result = {ok: true, entries: normalizeEntries(result.rows)}
 	} else {
+		const started = Date.now()
 		const scanned = await runScanner(scanRoots())
-		result = scanned.ok ? {ok: true, entries: normalizeEntries(scanned.rows)} : scanned
+		if (process.env.SKYDI_DEBUG_INDEX) console.error('index.scan ms=' + (Date.now() - started) + ' rows=' + (scanned.rows?.length ?? 0))
+		if (scanned.ok) {
+			const entries = normalizeEntries(scanned.rows)
+			if (process.env.SKYDI_DEBUG_INDEX) console.error('index.normalize ms=' + (Date.now() - started) + ' entries=' + entries.length)
+			result = {ok: true, entries}
+		} else result = scanned
 	}
 	if (!result?.ok || !Array.isArray(result.entries)) {
 		const stale = readIndex(file, true)

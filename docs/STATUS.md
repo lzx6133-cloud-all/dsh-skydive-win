@@ -1,4 +1,17 @@
-# 4.0.0
+# 4.1.0
+
+本机验证版本，2027-01-02。发布前回归 158/158 通过（发布工作流 12 组 + 上游 model-picker/model-sync + desktop + fast-desktop）。
+
+- 打开浮窗即预热模型服务并真实探测宿主模型服务可用性；修复预热子进程因 cwd 不同被 `stop()` 的旧问题，热子进程可被复用。
+- 应用索引：桌面只枚举顶层 `.lnk`，开始菜单逐目录容错枚举，TSV 输出替代 PowerShell JSON 序列化，优先 pwsh7，超时 60 秒，过期先用旧索引后台刷新，失败负缓存 15 秒。
+- 本地打开：直接 `fastLaunch` + `verifyLaunch`（快速通道首验 1800ms），移除打开前全量探测；窗口确认但未前台时用 `fastFocus` 切回。
+- 复合指令：`planOpen` 识别“打开 X + 并/然后/接着/再/之后/顺便 + 剩余”；本地先发射 X 并预热模型，再由模型接力同一回合。`desktop-tool` 增加已验证窗口绑定缓存（3 秒内连续 type/key 不重复 `listWindows`），单文本控件窗口的 type 走 fast helper Unicode 输入。
+- 记事本纯输入本地完成：`fast-desktop.cs` 新增 `typeText`（前台进程名精确匹配才发 Unicode 按键，不污染剪贴板），仅对 `notepad.exe` + “输入/键入/填写/写 文本”启用；含额外动作回退模型接力。
+- 模型等待首包 6 秒 / 解析 5 秒时浮窗提示“网络较慢，模型加载中…”；操作成功默认保持安静。
+- 实测：`打开记事本` host 耗时 5.5 秒 → 0.97–1.18 秒（稳态）；`打开记事本并输入你好，然后全选` 模型接力 43.1 秒 → 11.9 秒（模型 4 轮/工具 3 次/失败 0），回复缩减为一句。
+- 待发布：本机没有目标仓库推送权限（当前 gh 账号只有 pull），npm 未登录；需要上游接受 PR 或提供有推送权限的凭据后推送 tag v4.1.0 触发 publish.yml。
+
+## 4.0.0
 
 [GitHub Release v4.0.0](https://github.com/lzx6133-cloud-all/dsh-skydive-win/releases/tag/v4.0.0) · [npm 4.0.0](https://www.npmjs.com/package/dsh-skydive-win/v/4.0.0)
 

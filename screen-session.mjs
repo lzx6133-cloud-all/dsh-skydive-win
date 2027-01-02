@@ -5,7 +5,11 @@ import {randomUUID} from 'node:crypto'
 // The actual DSH bridge carries a flat parameter DSL (not JSON Schema).
 export function visualCatalog(options,active,strict=false){
  if(!Array.isArray(options?.tools))return options
- return {...options,tools:options.tools.map(tool=>{
+ // The float session only needs desktop + ask_user_question. Shell/file/agent
+ // tools fail inside the SDK worker (subprocess-local / ripgrep provider
+ // errors) and derail multi-step tasks, so they are not advertised to the model.
+ const allowed=options.tools.filter(tool=>tool?.name==='desktop'||tool?.name==='ask_user_question')
+ return {...options,tools:allowed.map(tool=>{
   if(tool?.name!=='desktop'||!Array.isArray(tool.parameters?.action?.enum))return tool
   const parameters={...tool.parameters}
   const hidden=new Set(active?['screenshot']:['pointer','screen_frame'])

@@ -8,6 +8,11 @@ import {ScreenRelay,visualCatalog} from './screen-session.mjs'
 import {effortFor} from './routing.mjs'
 import {autoDecision,routineCall} from './confirmation.mjs'
 import {HOST_BRIDGE_PROVIDER,proxyLLMStream,proxyLLMResolve} from './provider-bridge.mjs'
+import {appendFileSync} from 'node:fs'
+const DBG_FILE=process.env.SKYDIVE_DEBUG_LOG||((process.env.USERPROFILE||'.')+'/.dsh/skydive-debug.log')
+function dlog(...parts){try{if(process.env.SKYDIVE_DEBUG!=='1')return;appendFileSync(DBG_FILE,new Date().toISOString()+' '+parts.map(p=>typeof p==='string'?p:JSON.stringify(p)).join(' ')+'\n')}catch{}}
+// 预热与发送必须用同一个工作目录，否则 send() 会把刚预热好的子进程当成“换了项目”而重启。
+const defaultCwd=()=>process.cwd()||work
 // 提示词超过这个时间没有任何事件，就认为模型或连接卡死，主动收尾，避免浮窗永远停在“正在处理…”。
 const PROMPT_TIMEOUT=Number(process.env.SKYDIVE_PROMPT_TIMEOUT_MS)||600000
 const MAX_REPLY=4000
@@ -52,7 +57,7 @@ export class DesktopTask{
   this.questions=[];this.reply='';this.status='就绪'
    this.resume=false;this.resumePending=false;this.prompted=false;this.stderr=''
   // 请求号必须单调递增：固定用 1..4 时，叠加的 prompt/resume 会撞号，响应归属就错了。
-   this.history=[];this.historySeq=0;this.steps=0;this.inflight=new Map();this.seq=0;this.pending=new Map()
+  this.history=[];this.historySeq=0;this.steps=0;this.inflight=new Map();this.seq=0;this.pending=new Map();this.turnCost=0;this.totalCost=0;this.usage=null;this.warmChoice=null
    // 实时模式：未确认的插话、排队计数、服务端真实会话 id（与我们发出的引用 id 可能不同）。
    this.steerPending=new Map();this.steers=0;this.queued=0;this.cancelled=false;this.serverSid=null
  }
@@ -96,7 +101,7 @@ export class DesktopTask{
  }
  state(status=this.status){
   this.status=status
-  this.post({kind:'state',sid:this.sid,runId:this.runId,revision:++this.revision,phase:this.phase,autoAllowed:this.paused&&!!this.autoAllowed,model:[this.choice?.model,this.choice?.reasoningEffort].filter(Boolean).join(' / '),title:'操控电脑',busy:!!this.busy,status,reply:this.reply,steps:this.steps,history:this.history.map(({number,label,outcome,elapsed})=>({number,label,outcome,elapsed})),activity:[...this.inflight.values()].at(-1),finished:this.finished===true})
+  this.post({kind:'state',sid:this.sid,runId:this.runId,revision:++this.revision,phase:this.phase,autoAllowed:this.paused&&!!this.autoAllowed,model:[this.choice?.model,this.choice?.reasoningEffort].filter(Boolean).join(' / '),title:'操控电脑',busy:!!this.busy,status,reply:this.reply,steps:this.steps,cost:Math.round(this.turnCost*1e6)/1e6,totalCost:Math.round(this.totalCost*1e6)/1e6,history:this.history.map(({number,label,outcome,elapsed})=>({number,label,outcome,elapsed})),activity:[...this.inflight.values()].at(-1),finished:this.finished===true})
  }
  write(obj){
   if(this.child?.stdin.writable)this.child.stdin.write(JSON.stringify({jsonrpc:'2.0',...obj})+'\n')
@@ -203,6 +208,7 @@ export class DesktopTask{
   /** 子进程 observer 的回执：steer 失败就退化成排队，避免话被吞掉。 */
   onMessage(message,p=this.child){
    if(!p||this.child!==p||!message||typeof message!=='object')return
+   if(String(message.op||'').startsWith('llm-'))dlog('ipc',message.op,String(message.id))
    if(message.op==='screen-request'||message.op==='screen-cancel'){this.screen.request(message,p);return}
    if(message.op==='llm-cancel'){this.cancelModel(message.id);return}
    if(message.op==='llm-start'){this.startModel(message,p);return}
@@ -229,40 +235,77 @@ export class DesktopTask{
    this.modelRequests.delete(key);controller.abort()
   }
   async hostService(){try{return await this.hostLLM?.()}catch{return null}}
-  startModel(message,p){
-   const id=String(message.id??'')
-   if(!id||this.modelRequests.has(id))return
+ startModel(message,p){
+  const id=String(message.id??'')
+  if(!id||this.modelRequests.has(id))return
+   dlog('startModel.begin',{id,adaptive:!!this.adaptive,steps:this.steps})
    const controller=new AbortController();this.modelRequests.set(id,controller)
    void (async()=>{
+    let slowTimer=null,hinted=false,firstChunk=false
+    const clearSlow=()=>{if(slowTimer){clearTimeout(slowTimer);slowTimer=null}}
+    const restoreSlow=()=>{if(hinted&&this.busy&&!this.paused&&!this.questions.length&&!controller.signal.aborted)this.state('正在处理…')}
+    // 模型首包 6 秒未到：多半是在等网络/服务端加载，明确在浮窗提醒，避免用户以为卡死。
+    slowTimer=setTimeout(()=>{
+     slowTimer=null
+     if(controller.signal.aborted||this.child!==p||!this.busy||firstChunk)return
+     hinted=true;this.timing?.mark('modelSlowHint');dlog('model.slow-hint',{id,stage:'stream'})
+     if(!this.paused&&!this.questions.length&&this.busy)this.state('网络较慢，模型加载中…')
+    },6000)
     try{
      const llm=await this.hostService()
      if(controller.signal.aborted||this.child!==p)return
      let options=visualCatalog(message.options,!!this.screen.active(),this.recheck)
-     if(options&&this.adaptive&&!this.recheck&&!this.steps&&!this.screen.grant){
-      const source=options.reasoningEffort===undefined?this.choice:options
-      const adjusted=effortFor(source,this.text)
-      if(adjusted!==source)options={...options,reasoningEffort:adjusted.reasoningEffort}
+     if(options&&this.adaptive&&!this.recheck&&!this.screen.grant){
+      const chosen=this.choice?.reasoningEffort
+      if(!chosen){
+       // Float execution defaults to no thinking, so everyday UI steps are not
+       // held up by long reasoning. An effort explicitly chosen in the main
+       // window (DeepSeek model selected with its own effort) is honored.
+       options={...options,reasoningEffort:'off'}
+      }else if(!this.steps){
+       const source=options.reasoningEffort===undefined?this.choice:options
+       const adjusted=effortFor(source,this.text)
+       if(adjusted!==source)options={...options,reasoningEffort:adjusted.reasoningEffort}
+      }
      }
      if(this.timing)this.timing.times.modelRounds=(this.timing.times.modelRounds||0)+1
      this.timing?.mark('modelRequest')
      const started=performance.now(),visual=!!this.screen.grant
-     let first
-     await proxyLLMStream(llm,this.choice?.provider,id,options,controller.signal,payload=>{
-      if(payload.op==='llm-chunk'){this.timing?.mark('modelFirstChunk');first??=Math.round(performance.now()-started)}
+    let first
+    dlog('startModel.stream',{id,model:this.choice?.model,provider:this.choice?.provider,effort:options?.reasoningEffort,tools:Array.isArray(options?.tools)?options.tools.length:null})
+    await proxyLLMStream(llm,this.choice?.provider,id,options,controller.signal,payload=>{
+      if(payload.op==='llm-chunk'){
+       if(!firstChunk){firstChunk=true;clearSlow();restoreSlow()}
+       this.timing?.mark('modelFirstChunk');first??=Math.round(performance.now()-started)
+      }
       return this.emitModel(payload,p)
-     })
-     if(visual)this.log('visual model '+JSON.stringify({firstMs:first,totalMs:Math.round(performance.now()-started),cancelled:controller.signal.aborted}))
-    }finally{if(this.modelRequests.get(id)===controller)this.modelRequests.delete(id)}
+    })
+    dlog('startModel.end',{id})
+    if(visual)this.log('visual model '+JSON.stringify({firstMs:first,totalMs:Math.round(performance.now()-started),cancelled:controller.signal.aborted}))
+    }finally{clearSlow();restoreSlow();if(this.modelRequests.get(id)===controller)this.modelRequests.delete(id)}
    })()
   }
-  async resolveModel(message,p){
-   const id=String(message.id??'')
-   if(!id||this.modelRequests.has(id))return
+ async resolveModel(message,p){
+  const id=String(message.id??'')
+  if(!id||this.modelRequests.has(id))return
+   dlog('resolveModel.begin',{id,model:String(message.model??'')})
    const controller=new AbortController();this.modelRequests.set(id,controller)
-   try{
-    const llm=await this.hostService()
-    await proxyLLMResolve(llm,this.choice?.provider,String(message.model??''),id,controller.signal,payload=>this.emitModel(payload,p),HOST_BRIDGE_PROVIDER)
-   }finally{if(this.modelRequests.get(id)===controller)this.modelRequests.delete(id)}
+  let resolveHinted=false
+  const slowTimer=setTimeout(()=>{
+   if(controller.signal.aborted||!this.busy||this.paused||this.questions.length)return
+   resolveHinted=true;this.timing?.mark('resolveSlowHint');dlog('model.slow-hint',{id,stage:'resolve'})
+   this.state('网络较慢，模型加载中…')
+  },5000)
+  try{
+   const llm=await this.hostService()
+   dlog('resolveModel.llm',{has:!!llm,resolve:typeof llm?.resolveModelInfo,list:typeof llm?.listModels,provider:String(this.choice?.provider||''),model:String(message.model??'')})
+   await proxyLLMResolve(llm,this.choice?.provider,String(message.model??''),id,controller.signal,payload=>this.emitModel(payload,p),HOST_BRIDGE_PROVIDER)
+   dlog('resolveModel.end',{id})
+  }finally{
+   clearTimeout(slowTimer)
+   if(resolveHinted&&this.busy&&!this.paused&&!this.questions.length&&!controller.signal.aborted)this.state('正在处理…')
+   if(this.modelRequests.get(id)===controller)this.modelRequests.delete(id)
+  }
   }
   /** 用户点“停止”：只结束子进程，保留会话 id，下次发送时 session/resume 接回同一段对话。 */
  stop(immediate=false){
@@ -293,15 +336,34 @@ export class DesktopTask{
   }else return
   this.state(step.label)
  }
- warm(model){
-  if(this.paused||this.child||this.busy||this.prompted||!model)return
-  this.choice=model;this.warming=true
-  try{this.start()}catch{this.shutdown(false)}
+ async warm(model){
+  if(this.paused||this.child||this.busy||this.prompted||!model||this.warmingCheck)return
+  this.warmingCheck=true
+  try{
+   this.choice=model;this.warmChoice={...model}
+   // 宿主模型服务在插件重载后可能十几秒内还没注册好。直接起 SDK 子进程会白等十几秒
+   // 才在 init 阶段报“模型服务尚未就绪”；先真实试调元数据，能应答再起进程，期间不起无效子进程。
+   let ready=false
+   for(let attempt=0;attempt<120;attempt++){
+    if(this.paused||this.child||this.busy||this.prompted)return
+    try{
+     const llm=await this.hostService()
+     if(typeof llm?.resolveModelInfo==='function')ready=!!(await llm.resolveModelInfo(model.provider,model.model,AbortSignal.timeout(4000)))
+     else if(typeof llm?.listModels==='function')ready=Array.isArray(await llm.listModels(model.provider))
+    }catch(e){ready=false;if(attempt<3)dlog('warm.probe.err',String(e?.message||e).slice(0,120))}
+    if(ready){dlog('warm.probe.ready',{provider:String(model.provider||''),model:String(model.model||''),attempt});break}
+    await new Promise(resolve=>setTimeout(resolve,1000))
+   }
+   if(!ready||this.paused||this.child||this.busy||this.prompted)return
+   this.warming=true
+   try{this.start()}catch{this.shutdown(false)}
+  }finally{this.warmingCheck=false}
  }
  /** 回合结束后偷偷预热下一个子进程：不改界面文案，只把 8 秒冷启动挪到用户思考时间里。 */
  prewarm(model=this.choice){
   if(this.paused||this.child||this.busy||!model?.provider||!model?.model)return
-  this.choice={...model,cwd:this.choice?.cwd}
+  this.choice={...model,cwd:this.choice?.cwd||model.cwd||defaultCwd()}
+  this.warmChoice={...this.choice}
   this.warming=true;this.quiet=true
   try{this.start()}catch{this.warming=false;this.quiet=false;this.shutdown(false)}
  }
@@ -337,22 +399,26 @@ export class DesktopTask{
   this.timing?.mark('sdkStart')
   this.observing=false;this.fenced=false
   const {patch,provider,model,reasoningEffort}=prepare(this.choice)
-  const cwd=this.choice?.cwd||work;this.choice={provider,model,reasoningEffort,cwd,accountId:this.choice?.accountId}
+  const cwd=this.choice?.cwd||defaultCwd();this.choice={provider,model,reasoningEffort,cwd,accountId:this.choice?.accountId}
   // 子进程只认识桥接别名；真正的 provider 留在本进程，由模型请求按用户当次选择还原。
   const childChoice=childModelChoice(this.choice)
   // ipc 通道给子进程里的 observer 用（steer/cancel）；profile 可用 SKYDIVE_PROFILE 覆盖，默认仍是精简的 sdk。
   const profile=process.env.SKYDIVE_PROFILE||'sdk'
   const p=this.child=spawn(node,[cli,'--profile',profile,'--patch',patch],{cwd,windowsHide:true,stdio:['pipe','pipe','pipe','ipc'],env:{...nodeEnv,SKYDIVE_RECHECK:this.recheck?'1':'0'}})
+  dlog('sdk.spawn',{warming:!!this.warming,busy:!!this.busy,prompted:!!this.prompted})
   p.on('message',message=>this.onMessage(message,p))
   const fail=()=>{if(this.child===p)this.fail('操控电脑服务（agent-desktop）连接失败，请核对模型和插件配置。')}
   p.on('error',fail)
-  p.on('exit',code=>{
+  p.on('exit',(code,signal)=>{
+   dlog('sdk.exit',{code,signal:signal||null,childSame:this.child===p,warming:!!this.warming,busy:!!this.busy,ready:!!this.ready})
    if(this.child===p&&code===78&&this.recheck&&this.pause('stale'))return
    if(this.child===p&&code!==0)this.log('child-exit '+code)
    fail()
   })
   p.stdin.on('error',fail)
-  this.timeout=setTimeout(fail,35000)
+  // 安静预热要能扛住机器繁忙时的慢启动（实测 SDK 冷启动 17–60 秒）；真正等用户指令的启动仍用原来的 35 秒。
+  const bootMs=this.warming&&!this.busy?120000:35000
+  this.timeout=setTimeout(fail,bootMs)
   this.stderr=''
   createInterface({input:p.stderr}).on('line',line=>{
    if(this.child!==p)return
@@ -371,6 +437,7 @@ export class DesktopTask{
    const label=this.pending.get(m.id)
    this.pending.delete(m.id)
    if(!label)return
+   dlog('rpc.resp',String(label),m.error?('ERR '+JSON.stringify(m.error).slice(0,220)):'ok')
    if(m.error){
     if(label==='resume'){
      this.resumePending=false
@@ -382,12 +449,13 @@ export class DesktopTask{
     }
     this.fail(this.describe(m.error));return
    }
-     if(label==='init'){
-     this.timing?.mark('sdkReady')
+    if(label==='init'){
+    this.timing?.mark('sdkReady')
+    dlog('sdk.init',{warmed:this.warming,busy:this.busy,local:!!this.local,resume:this.resume})
      clearTimeout(this.timeout);this.ready=true;this.stderr=''
      const warmed=this.warming
      // 预热期间用户就开口了：不要吞掉这一轮，直接接着 resume/prompt。
-     if(warmed){this.warming=false;const quiet=this.quiet;this.quiet=false;if(!this.busy&&!quiet)this.state('就绪')}
+    if(warmed){this.warming=false;const quiet=this.quiet;this.quiet=false;if(!this.busy&&!quiet)this.state('就绪')}
      // 停止/接管后的预热子进程也必须接回原会话：只把进程拉起来却不 resume，
      // 下一句话会拿旧 sid 去 session/prompt，服务端按新建处理而报 session already exists。
      if(this.resume){
@@ -411,12 +479,14 @@ export class DesktopTask{
    if(label==='prompt'){
     // 服务端可能给会话另发真实 id（我们传的只是引用），后续调用以它为准。
     this.accepted=true
+    dlog('sdk.prompt.ack',{sid:String(m.result?.sessionId||'')})
     const real=m.result?.sessionId
     if(real&&String(real)!==this.sid&&String(real)!==this.serverSid){this.serverSid=String(real);this.log('server-sid '+this.serverSid)}
     this.rpc('wait','session/wait',{sessionId:this.serverSid||this.sid})
     return
    }
    if(label==='wait'){
+    dlog('sdk.wait.done',{turnError:!!this.turnError})
     this.timing?.finish(this.turnError?'error':'done');this.timing=null
     const paused=this.cancelled
     this.clearWatch();this.busy=false;this.questions=[];this.post({kind:'dismiss'})
@@ -438,10 +508,11 @@ export class DesktopTask{
   timing.mark('dispatch')
   this.runId=randomUUID();this.text=text;this.reply='';this.accepted=false
   this.busy=true;this.turnError=false;this.finished=false;this.cancelled=false
-  this.finishOpenSteps();this.history=[];this.historySeq=0;this.steps=1
+  this.finishOpenSteps();this.history=[];this.historySeq=0;this.steps=1;this.turnCost=0;this.usage=null
   const label=plan.focusOnly?'切换窗口':'启动应用'
-  this.recordStep({step:1,desktop:true,label})
-  this.state(label)
+ this.recordStep({step:1,desktop:true,label})
+ this.state(label)
+ dlog('sendLocal.start',{text:String(text||'').slice(0,60),sid:this.sid})
   timing.mark('localStart')
   let result
   try{result=await run(plan,token.signal)}
@@ -450,13 +521,23 @@ export class DesktopTask{
   this.local=null
   this.busy=false;this.reply=result.reply
   this.finished=!!result.verified;this.turnError=!this.finished
-  this.finishStep(1,this.finished?'verified':'unknown')
-  timing.mark('firstResult')
-  if(this.finished)timing.mark('firstVerified')
-  timing.finish(this.finished?'local-done':'local-unverified');this.timing=null
-  this.state(this.finished?'就绪':'未确认前台窗口')
+ this.finishStep(1,this.finished?'verified':'unknown')
+ timing.mark('firstResult')
+ if(this.finished)timing.mark('firstVerified')
+ // “打开 X 并/然后…”：本地发射并确认后，把剩余步骤交给模型接力，复用同一回合计时。
+ if(this.finished&&plan?.relay?.prompt&&plan?.relay?.model){
+  timing.mark('localOpenDone')
+  this.timing=timing
+  dlog('sendLocal.relay',{model:String(plan.relay.model.model||''),text:String(plan.relay.prompt||'').slice(0,80)})
+  try{this.send(plan.relay.prompt,plan.relay.model,false,timing,plan.relay.adaptive!==false,true)}
+  catch(e){this.fail(e?.message||String(e))}
+  return
  }
- send(text,model=this.choice,recheck=false,timing=null,adaptive=true){
+ timing.finish(this.finished?'local-done':'local-unverified');this.timing=null
+ this.state(this.finished?'就绪':'未确认前台窗口')
+ dlog('sendLocal.end',{verified:!!this.finished})
+ }
+ send(text,model=this.choice,recheck=false,timing=null,adaptive=true,keepHistory=false){
   if(!this.screen.allows(model))this.screen.revoke()
   if(this.screen.historyRecipient&&this.screen.historyRecipient!==this.screen.recipient(model)){
    const previousSid=this.sid
@@ -468,21 +549,27 @@ export class DesktopTask{
   }
   if(model){
    const changed=['provider','model','accountId','reasoningEffort'].some(k=>model[k]!==this.choice?.[k])
-   if(this.child&&(changed||(!this.prompted&&this.choice?.cwd&&(model.cwd||work)!==this.choice?.cwd)))this.stop()
+   dlog('send.choice',{child:!!this.child,changed,warming:!!this.warming,prompted:!!this.prompted,cur:[this.choice?.provider,this.choice?.model,this.choice?.accountId,this.choice?.reasoningEffort,this.choice?.cwd],next:[model.provider,model.model,model.accountId,model.reasoningEffort,model.cwd]})
+   // 浮窗会话只做桌面操作，cwd 不同不该重启已经预热好的 SDK 子进程（会白丢十几秒冷启动）。
+   // 只有模型/provider 真正变化才换进程；否则沿用当前子进程的 cwd。
+   const liveCwd=this.child?this.choice?.cwd:undefined
+   if(this.child&&changed)this.stop()
    // Existing conversations keep their working directory when the main tab changes.
-   this.choice={...model,cwd:this.prompted?this.choice?.cwd:model.cwd}
+    this.choice={...model,cwd:liveCwd||(this.prompted?this.choice?.cwd:(model.cwd||defaultCwd()))}
   }
   this.blocked=0;this.timing=timing;this.adaptive=adaptive
   this.timing?.mark('dispatch')
   this.accepted=false;this.cancelled=false;this.runId=randomUUID();this.paused=false;this.recheck=recheck;this.autoAllowed=false
   this.finishOpenSteps()
-  if(!recheck){this.history=[];this.historySeq=0}
-  this.turnError=false;this.finished=false;this.steps=0
+  if(!recheck&&!keepHistory){this.history=[];this.historySeq=0}
+  this.turnError=false;this.finished=false;this.steps=0;this.turnCost=0;this.usage=null
   this.busy=true;this.reply='';this.text=text
   this.state(this.ready?'正在处理…':'正在连接操控电脑服务…')
+  dlog('send.start',{ready:this.ready,warming:this.warming,child:!!this.child,local:!!this.local,warm:[this.warmChoice?.provider,this.warmChoice?.model,this.warmChoice?.reasoningEffort,this.warmChoice?.accountId],send:model&&[model.provider,model.model,model.reasoningEffort,model.accountId]})
   try{if(!this.child)this.start();else if(!this.warming)this.prompt()}catch(e){this.fail(e.message)}
  }
 prompt(){
+  dlog('prompt.enter',{local:!!this.local,resumePending:this.resumePending})
   if(this.local)return
   if(this.recheck&&!this.fenced){
    if(!this.waitingFence)this.waitingFence=setTimeout(()=>this.fail('未能启用窗口检查 · 已停止恢复'),2500)
@@ -491,6 +578,7 @@ prompt(){
   // resume 还在路上：等它回包后由它接手发这一轮，别抢先用旧 sid 发 session/prompt。
   if(this.resumePending)return
   this.prompted=true
+  dlog('prompt.send',{busy:this.busy,ready:this.ready})
   this.state('正在处理…')
   this.timing?.mark('sdkPrompt')
   this.arm()
@@ -518,6 +606,7 @@ prompt(){
   }
   if(method!=='session.event'||this.questions.length)return
   const e=p.event,d=e.data
+  if(['turn/start','turn/end','assistant/message','tool/call','tool/result'].includes(e.type))dlog('event',e.type,String(d.turn||''),String(d.step||''))
  if(p.sessionId&&p.sessionId!==this.sid&&p.sessionId!==this.serverSid)return
   if(e.type==='tool/call'){
     this.timing?.mark('firstTool')
@@ -558,6 +647,8 @@ prompt(){
   if(e.type==='turn/end')this.turnError=d.reason?.kind==='error'
   if(e.type==='step/start')this.state('正在处理…')
   if(e.type==='assistant/message'){
+   const usage=d.usage||d.message?.usage
+   if(usage&&typeof usage==='object'){const delta=costCnyOf(usage);this.turnCost+=delta;this.totalCost+=delta;this.usage=usage}
    const answer=d.message.content.filter(x=>x.type==='text').map(x=>x.text).join('\n')
    if(answer)this.reply=fold(answer,MAX_REPLY),this.state()
   }
@@ -616,6 +707,22 @@ prompt(){
 /** SDK 子进程用固定别名启动；用户选择的真实 provider 仅在主程序侧使用。 */
 export function childModelChoice(choice){
   return {...choice,provider:HOST_BRIDGE_PROVIDER}
+}
+
+/**
+ * Estimated spend in CNY for one model reply, from the usage block the SDK
+ * attaches to every assistant message. DeepSeek Flash list price (CNY / 1M
+ * tokens): cache miss 1, cache hit 0.02, output 4. Peak weekday windows in
+ * UTC double the rates. Purely an estimate for the float's spend chip.
+ */
+export function costCnyOf(usage, at=Date.now()){
+ if(!usage||typeof usage!=='object')return 0
+ const n=k=>Number.isFinite(Number(usage[k]))?Number(usage[k]):0
+ const input=n('inputTokens'),output=n('outputTokens'),cacheRead=n('cacheReadTokens'),cacheWrite=n('cacheWriteTokens')
+ const day=new Date(at),wd=day.getUTCDay(),hr=day.getUTCHours()
+ const peak=wd>=1&&wd<=5&&((hr>=1&&hr<4)||(hr>=6&&hr<10))
+ const cost=(input*1+cacheRead*0.02+cacheWrite*1+output*4)*(peak?2:1)/1e6
+ return Number.isFinite(cost)?cost:0
 }
 
 /**

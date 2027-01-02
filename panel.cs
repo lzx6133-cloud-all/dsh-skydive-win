@@ -148,13 +148,14 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
   bool asking=token!=""&&!welcomeOn;
   UI<StackPanel>("Ask").Visibility=asking?Visibility.Visible:Visibility.Collapsed;
   UI<Grid>("Strip").Visibility=(asking||welcomeOn||compactTask)?Visibility.Collapsed:Visibility.Visible;
-  double width=Sharing?456:(historyOpen||compactTask||voiceQueue.Count>0||paused||localActive||busy||continuous||speaker!=null||welcomeOn||asking||input.Text.Length>11||(!hideDetails&&reply.Text.Length>0))?386:272;if(w.Width!=width){var work=SystemParameters.WorkArea;w.Left=Math.Max(work.Left,Math.Min(work.Right-width,w.Left+(w.Width-width)/2));w.Width=width;}bool detail=compactTask||asking||paused||continuous||Pending()||speaker!=null||busy||listening||!(status.Text.StartsWith("就绪")||status.Text.StartsWith("新会话")||status.Text.StartsWith("本轮结束")||status.Text=="");
+   double width=Sharing?420:welcomeOn?360:asking?360:(historyOpen||compactTask||voiceQueue.Count>0||paused||localActive||busy||continuous||speaker!=null||input.Text.Length>11||(!hideDetails&&reply.Text.Length>0))?328:248;if(w.Width!=width){var work=SystemParameters.WorkArea;w.Left=Math.Max(work.Left,Math.Min(work.Right-width,w.Left+(w.Width-width)/2));w.Width=width;}bool detail=compactTask||asking||paused||continuous||Pending()||speaker!=null||busy||listening||!(status.Text.StartsWith("就绪")||status.Text.StartsWith("新会话")||status.Text.StartsWith("本轮结束")||status.Text=="");
   UI<Grid>("Bar").Visibility=(detail&&!welcomeOn)?Visibility.Visible:Visibility.Collapsed;
   var take=UI<Button>("Take");
   UI<Button>("ContinueTask").Visibility=paused?Visibility.Visible:Visibility.Collapsed;
   take.Visibility=paused||Pending()||speaker!=null||continuous?Visibility.Visible:Visibility.Collapsed;
   take.Content=paused?"结束":Pending()?"接管":speaker!=null?"停读":"结束";
   TaskLayout(asking,welcomeOn);
+  UI<Button>("ClosePanel").Visibility=UI<Grid>("Strip").Visibility==Visibility.Collapsed?Visibility.Visible:Visibility.Collapsed;
   body.Visibility=(compactTask||asking||hideDetails||welcomeOn)?Visibility.Collapsed:Visibility.Visible;
  send.Visibility=Pending()||(!listening&&input.Text.Trim().Length>0)?Visibility.Visible:Visibility.Collapsed;
  mic.Visibility=Pending()?Visibility.Collapsed:Visibility.Visible;
@@ -234,7 +235,7 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
       // 宿主语音只是可选增强：挂载失败时主程序会回报 degraded，面板继续用本地识别并说明原因。
       if(true.Equals(Get(m,"degraded"))){
         string why=S(m,"reason");
-        State(Dictating()?"云端语音不可用 · 继续使用本地识别":(localOption!=null&&localOption.IsEnabled)?"云端语音不可用 · 已降级为本地识别":"云端语音不可用 · 可右键语音按钮查看原因");
+        if(Dictating())State("云端语音不可用 · 继续使用本地识别");
         if(localOption!=null)localOption.ToolTip="云端语音暂不可用"+(String.IsNullOrWhiteSpace(why)?"":"："+why);
       }
       return;
@@ -255,6 +256,7 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
     revision=rev;
    }
    ReadHistory(m);
+   {double c,t;var ci=System.Globalization.CultureInfo.InvariantCulture;if(double.TryParse(S(m,"cost"),System.Globalization.NumberStyles.Float,ci,out c))turnCost=c;if(double.TryParse(S(m,"totalCost"),System.Globalization.NumberStyles.Float,ci,out t))totalCost=t;}
    if(Sharing&&next!=sid)EndScreen();
    if(runId!=S(m,"runId")){issued=null;pressed=null;}
    PhaseFrom(m);
@@ -416,7 +418,8 @@ static readonly string welcomeMark=Path.Combine(Environment.GetFolderPath(Enviro
  input.PreviewMouseMove+=(o,a)=>{if(input.Text.Length==0&&a.LeftButton==MouseButtonState.Pressed&&(a.GetPosition(w)-origin).Length>5){input.ReleaseMouseCapture();Drag();}};
  fresh.Click+=(o,a)=>Request("new");
  UI<Button>("Accept").Click+=(o,a)=>Answer(true);UI<Button>("Decline").Click+=(o,a)=>Answer(false);
- mic.Click+=(o,a)=>Dictate();UI<Button>("Live").Click+=(o,a)=>ToggleLive();send.Click+=(o,a)=>Go();
+  mic.Click+=(o,a)=>Dictate();UI<Button>("Live").Click+=(o,a)=>ToggleLive();send.Click+=(o,a)=>Go();
+  UI<Button>("CloseStrip").Click+=(o,a)=>HidePanel();UI<Button>("ClosePanel").Click+=(o,a)=>HidePanel();
  input.TextChanged+=(o,a)=>{if(autoListening&&!writingVoice)EndConversation();if(input.Text.Length==0)draftSid="";else if(draftSid=="")draftSid=sid;UI<TextBlock>("Hint").Visibility=input.Text.Length==0?Visibility.Visible:Visibility.Hidden;Layout();};
  SetupTaskPanel();
   w.Closed+=(o,a)=>{closing=true;reconnect.Stop();CloseRing();WatchMouse(false);WatchEscape(false);CloseWorker();CancelRead();CancelAuto();StopCmd();if(revealEvent!=null)revealEvent.Dispose();if(speech!=null)speech.Dispose();};
