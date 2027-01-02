@@ -37,9 +37,10 @@ async function boot(host, mode) {
   const profile = join(root, 'profiles', 'ci')
   const home = join(root, 'home')
   mkdirSync(join(profile, 'node_modules'), { recursive: true })
-  mkdirSync(join(home, '.dsh', 'skydive-private'), { recursive: true })
+  // DSH_HOME is the harness data directory itself (not <USERPROFILE>/.dsh).
+  mkdirSync(join(root, 'skydive-private'), { recursive: true })
   // Keep the background voice-pack downloader out of this test.
-  writeFileSync(join(home, '.dsh', 'skydive-private', 'no-voice-pack'), '1')
+  writeFileSync(join(root, 'skydive-private', 'no-voice-pack'), '1')
   // The desktop app ships dsh-desktop-host; the plain CLI install does not.
   // Include it only when the runtime under test actually provides it.
   const bundles = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app']
@@ -71,7 +72,7 @@ async function boot(host, mode) {
   let stdout = '', stderr = ''
   child.stdout.on('data', chunk => { stdout += chunk })
   child.stderr.on('data', chunk => { stderr += chunk })
-  const healthFile = join(home, '.dsh', 'skydive-health.txt')
+  const healthFile = join(root, 'skydive-health.txt')
   const health = () => { try { return readFileSync(healthFile, 'utf8') } catch { return '' } }
   const started = Date.now()
   const waitFor = async (test, limit) => {

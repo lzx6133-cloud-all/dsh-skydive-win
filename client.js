@@ -7,6 +7,15 @@ window.__ModuleLoader__.load({
    const effort=model?.reasoning?.defaultEffort
    return {provider:group.id,model:model.id,...(typeof effort==='string'&&effort?{reasoningEffort:effort}:{})}
   }
+  // An explicit override is a different identity from the main window's
+  // selection. Never inherit its accountId: a screen grant bound to account A
+  // must not become valid for an override that might route through account B.
+  function overrideModelSelection(value,cwd){
+   if(!value)return undefined
+   return {provider:value.provider,model:value.model,
+    ...(typeof value.reasoningEffort==='string'&&value.reasoningEffort?{reasoningEffort:value.reasoningEffort}:{}),
+    ...(typeof cwd==='string'&&cwd?{cwd}:{})}
+  }
   function modelDisplayName(groups,choice){
    if(!choice)return '跟随主窗口'
    for(const group of Array.isArray(groups)?groups:[]){
@@ -124,13 +133,30 @@ window.__ModuleLoader__.load({
     const client=crypto.randomUUID()
     // 空闲不再用固定 2500ms 轮询：状态由主进程推送，轮询只在推送失联时兜底。
     const IDLE_MS=4000,BUSY_MS=2500
-    let modelOverride=null,modelOverrideReady=false
+    // The host owns the preference and its revision. Keeping "loading/error"
+    // distinct from a confirmed follow-main state prevents silent fallback when
+    // model-get fails. All sidebar windows watch the same host store.
+    let modelOverride=null,modelOverrideStatus='loading',modelOverrideError='',modelRevision=null,modelWatchGeneration=0,modelWatchRunning=false
     const modelListeners=new Set()
-    function publishModelOverride(value){
+    function notifyModelListeners(){for(const listener of [...modelListeners])try{listener()}catch{}}
+    function publishModelOverride(value,revision=modelRevision){
       modelOverride=value&&typeof value==='object'&&typeof value.provider==='string'&&typeof value.model==='string'
         ?{provider:value.provider,model:value.model,...(typeof value.reasoningEffort==='string'&&value.reasoningEffort?{reasoningEffort:value.reasoningEffort}:{})}:null
-      modelOverrideReady=true
-      for(const listener of [...modelListeners])try{listener()}catch{}
+      modelOverrideStatus='ready';modelOverrideError='';modelRevision=revision
+      notifyModelListeners()
+    }
+    function publishModelFailure(error){
+      modelOverrideStatus='error'
+      modelOverrideError=String(error?.message||error||'读取模型选择失败')
+      notifyModelListeners()
+    }
+    function publishModelLoading(){modelOverrideStatus='loading';modelOverrideError='';notifyModelListeners()}
+    function applyModelState(info){
+      if(!info||typeof info!=='object'||!Number.isSafeInteger(info.revision)||!('model' in info)){
+        publishModelFailure('读取模型选择失败：电脑助手返回了无效数据');return false
+      }
+      if(info.error){publishModelFailure(String(info.error));return false}
+      publishModelOverride(info.model??null,info.revision);return true
     }
     const mainSelectedModel=()=>{
       try{
@@ -144,13 +170,14 @@ window.__ModuleLoader__.load({
       }catch{}
     }
     const selectedModel=()=>{
-      if(modelOverrideReady&&modelOverride){
+      if(modelOverrideStatus!=='ready')return undefined
+      if(modelOverride){
         let cwd
         try{
           const rows=Object.values(sessions.list.getSnapshot().byId).filter(r=>r.retainedBy?.mainView>0)
           if(rows.length===1)cwd=rows[0].cwd
         }catch{}
-        return {...modelOverride,cwd}
+        return overrideModelSelection(modelOverride,cwd)
       }
       return mainSelectedModel()
     }
@@ -161,21 +188,48 @@ window.__ModuleLoader__.load({
       if(!result.ok)throw Error('电脑助手暂不可用')
       return result.value
     }
-    async function refreshModelOverride(){
+    async function fetchModelOverride(generation=modelWatchGeneration){
+      let info
+      try{info=await call('panel',{op:'model-get'})}
+      catch(error){
+        if(!abort.signal.aborted&&generation===modelWatchGeneration)publishModelFailure('读取模型选择失败：'+String(error?.message||error))
+        return false
+      }
+      // A retry may supersede an earlier read while it is still in flight; a
+      // stale success or failure must never overwrite the newer state.
+      if(abort.signal.aborted||generation!==modelWatchGeneration)return false
+      return applyModelState(info)
+    }
+    async function refreshModelOverride(){return fetchModelOverride(modelWatchGeneration)}
+    async function startModelSync(showLoading=true){
+      const generation=++modelWatchGeneration
+      modelWatchRunning=true
+      if(showLoading)publishModelLoading()
       try{
-        const info=await call('panel',{op:'model-get'})
-        if(info&&typeof info==='object'&&'model' in info)publishModelOverride(info.model??null)
-      }catch{}
+        if(!await fetchModelOverride(generation)||generation!==modelWatchGeneration)return
+        while(generation===modelWatchGeneration&&!abort.signal.aborted){
+          let info
+          try{info=await call('panel',{op:'model-watch',since:modelRevision})}
+          catch(error){
+            if(!abort.signal.aborted&&generation===modelWatchGeneration)publishModelFailure('读取模型选择失败：'+String(error?.message||error))
+            return
+          }
+          if(generation!==modelWatchGeneration||abort.signal.aborted)return
+          if(!applyModelState(info))return
+        }
+      }finally{if(generation===modelWatchGeneration)modelWatchRunning=false}
     }
     async function saveModelOverride(model){
-      const result=await call('panel',{op:'model-set',model})
+      let result
+      try{result=await call('panel',{op:'model-set',model})}
+      catch(error){publishModelFailure('保存模型选择失败：'+String(error?.message||error));throw error}
       if(result&&typeof result==='object'&&result.error)throw Error(String(result.error))
-      // A successful clear returns {model:null}; only trust the host's normalized copy.
-      if(!result||typeof result!=='object'||!('model' in result))throw Error('模型选择未保存')
-      publishModelOverride(result.model??null)
+      // Only trust the host's normalized copy and revision.
+      if(!applyModelState(result))throw Error(modelOverrideError||'模型选择未保存')
+      if(!modelWatchRunning)void startModelSync(false)
       return modelOverride
     }
-    void refreshModelOverride()
+    void startModelSync()
     // Only the window owning the panel answers a model request. No prompt crosses this boundary.
     const media=mediaSender(call,selectedModel)
     let polling=false,warmedAt=0,lastPush=0
@@ -216,6 +270,8 @@ window.__ModuleLoader__.load({
       const [error,setError]=React.useState(false)
       const [taskPhase,setTaskPhase]=React.useState('idle')
       const [preference,setPreference]=React.useState(modelOverride)
+      const [modelStatus,setModelStatus]=React.useState(modelOverrideStatus)
+      const [modelReadError,setModelReadError]=React.useState(modelOverrideError)
       const [pane,setPane]=React.useState('root')
       const [catalog,setCatalog]=React.useState(null)
       const [catalogLoading,setCatalogLoading]=React.useState(false)
@@ -255,7 +311,7 @@ window.__ModuleLoader__.load({
         return ()=>{publish=()=>{}}
       },[])
       React.useEffect(()=>{
-        const sync=()=>setPreference(modelOverride)
+        const sync=()=>{setPreference(modelOverride);setModelStatus(modelOverrideStatus);setModelReadError(modelOverrideError)}
         modelListeners.add(sync);sync()
         return ()=>modelListeners.delete(sync)
       },[])
@@ -298,6 +354,7 @@ window.__ModuleLoader__.load({
         void refreshModelOverride()
         if(!catalog&&!catalogLoading)void loadCatalog()
       }
+      function retryModel(){void startModelSync(true)}
       async function chooseModel(choice){
         setModelError('');setSaving(true)
         try{
@@ -314,9 +371,10 @@ window.__ModuleLoader__.load({
           setTimeout(()=>update('status'),450)
         }},h('svg',{width:16,height:16,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:1.8,strokeLinecap:'round',strokeLinejoin:'round','aria-hidden':true},h('path',{d:path})),text)
       }
-      const following=!preference
-      const current=modelOverrideReady&&modelOverride?modelOverride:mainSelectedModel()
-      const label=modelDisplayName(catalog?.groups,current)
+      const readError=modelStatus==='error'?modelReadError:''
+      const following=modelStatus==='ready'&&!preference
+      const current=modelStatus==='ready'?(preference||mainSelectedModel()):undefined
+      const label=modelStatus==='loading'?'正在读取模型选择…':modelStatus==='error'?'读取失败':modelDisplayName(catalog?.groups,current)
       const q=String(query||'').trim().toLowerCase()
       const showFollow=!q||['跟随主窗口','跟随','主窗口','自动','默认','follow main','follow','main'].some(term=>term.includes(q)||q.includes(term))
       const groups=visibleModelGroups(catalog?.groups,q)
@@ -338,8 +396,13 @@ window.__ModuleLoader__.load({
           })
         ))
       }
-      const notice=(modelError||catalogError)?h('div',{className:'sky-model-error',role:'alert'},modelError||catalogError,
-        catalogError&&h('button',{type:'button',className:'sky-retry',disabled:catalogLoading,onClick:()=>{void loadCatalog()}},catalogLoading?'加载中…':'重试')):null
+      const noticeText=modelError||readError||catalogError
+      const canRetry=!!(readError||catalogError)
+      const notice=noticeText?h('div',{className:'sky-model-error',role:'alert'},noticeText,
+        canRetry&&h('button',{type:'button',className:'sky-retry','data-sky-retry':'model',disabled:catalogLoading||saving||modelStatus==='loading',onClick:()=>{
+          if(readError)retryModel()
+          if(catalogError)void loadCatalog()
+        }},catalogLoading||modelStatus==='loading'?'重试中…':'重试')):null
       const modelsPane=h(React.Fragment,null,
         h('div',{className:'sky-pane-head'},
           h('button',{type:'button',className:'sky-back','aria-label':'返回电脑助手菜单',onClick:()=>{setPane('root');setQuery('');setModelError('');positionMenu()}},'‹'),
@@ -352,15 +415,17 @@ window.__ModuleLoader__.load({
           :catalogError&&!catalog?null
           :h('div',{className:'sky-models',role:'listbox','aria-label':'选择模型','aria-busy':saving||catalogLoading},options.length?options:h('div',{className:'sky-model-empty'},'没有匹配的模型')),
         catalog?.failures?.length?h('div',{className:'sky-model-foot'},'部分供应商目录不可用：'+catalog.failures.map(f=>f.name||f.id).join('、')):null,
-        h('div',{className:'sky-model-foot'},'仅作用于电脑助手，不改变主窗口模型。'+(saving?' 正在保存…':''))
+        h('div',{className:'sky-model-foot'},'仅作用于电脑助手，不改变主窗口模型；由主进程统一同步所有窗口。'+(saving?' 正在保存…':''))
       )
       const rootPane=h(React.Fragment,null,
         h('div',{className:'sky-title'},'电脑助手',h('span',{style:{opacity:.65,fontWeight:400,fontSize:11}},error?'连接中断':activity||phaseText[phase])),
-        h('button',{type:'button',className:'sky-action sky-model-trigger','aria-label':'选择模型，当前 '+label,title:label,onClick:openModels},
+        h('button',{type:'button',className:'sky-action sky-model-trigger','data-model-status':modelStatus,'aria-label':'选择模型，'+(modelStatus==='ready'?'当前 '+label:modelStatus==='error'?'模型读取失败':'正在读取当前模型'),title:label,onClick:openModels},
           h('svg',{width:16,height:16,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:1.8,strokeLinecap:'round',strokeLinejoin:'round','aria-hidden':true},h('path',{d:'M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z M4 7.5 12 12l8-4.5M12 12v9'})),
           h('span',{className:'sky-model-copy'},h('span',{className:'sky-model-caption'},'模型'),h('span',{className:'sky-model-value'},label)),
           h('svg',{className:'sky-chevron',width:14,height:14,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:1.8,strokeLinecap:'round',strokeLinejoin:'round','aria-hidden':true},h('path',{d:'M9 6l6 6-6 6'}))
         ),
+        modelStatus==='error'&&h('div',{className:'sky-model-error sky-model-read-error',role:'alert'},h('span',null,'电脑助手模型读取失败：'+modelReadError),
+          h('button',{type:'button',className:'sky-retry','data-sky-retry':'model',onClick:retryModel},'重试')),
         h('div',{className:'sky-sep'}),
         phase==='off'?item('show','打开浮窗','M12 4v16M4 12h16'):phase==='hidden'?item('show','显示浮窗','M2 12Q12 -3 22 12Q12 27 2 12Z M15 12a3 3 0 1 1 -6 0a3 3 0 1 1 6 0'):item('hide','隐藏浮窗','M4 12h16'),
         phase!=='off'&&item('exit','退出电脑助手','M12 2v10 M6 5a9 9 0 1 0 12 0')
@@ -414,7 +479,7 @@ window.__ModuleLoader__.load({
     return ()=>{media(false);abort.abort()}
    },'skydive launcher')
   }
-  return {inject:['slots','connection','sessions','modelDirectories','remote','remote.models'],apply,__test:{modelChoiceFor,modelDisplayName,visibleModelGroups}}
+  return {inject:['slots','connection','sessions','modelDirectories','remote','remote.models'],apply,__test:{modelChoiceFor,modelDisplayName,visibleModelGroups,overrideModelSelection}}
  },
  meta:()=>({stylesheets:{}})
 })

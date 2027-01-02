@@ -15,10 +15,26 @@ export function normalizeModelChoice(value){
  return {provider,model,...(effort?{reasoningEffort:effort}:{})}
 }
 
-/** Read one override; missing, invalid or partial files mean "follow the main window". */
+/** Read one override; fire-and-forget callers treat invalid/missing as follow-main. */
 export function readModelChoice(file){
- try{return normalizeModelChoice(JSON.parse(readFileSync(file,'utf8').replace(/^\uFEFF/,'')))}
- catch{return null}
+ const result=readModelChoiceResult(file)
+ return result.ok?result.model:null
+}
+
+/** Distinguish a genuinely absent preference from an unreadable or corrupt one. */
+export function readModelChoiceResult(file){
+ try{
+  const text=readFileSync(file,'utf8').replace(/^\uFEFF/,'')
+  const parsed=JSON.parse(text)
+  if(parsed===null)return {ok:true,model:null}
+  const normalized=normalizeModelChoice(parsed)
+  if(!normalized)return {ok:false,model:null,error:'模型选择配置损坏：请重新选择模型'}
+  return {ok:true,model:normalized}
+ }catch(error){
+  if(error?.code==='ENOENT')return {ok:true,model:null}
+  if(error instanceof SyntaxError)return {ok:false,model:null,error:'模型选择配置不是有效的 JSON，请重新选择模型'}
+  return {ok:false,model:null,error:'读取模型选择失败：'+(error?.message||error)}
+ }
 }
 
 /**

@@ -41,6 +41,7 @@ import {existsSync, mkdirSync, statSync} from 'node:fs'
 import {delimiter, dirname, isAbsolute, join} from 'node:path'
 import {homedir} from 'node:os'
 import {fileURLToPath} from 'node:url'
+import {home as dshHome} from './home.mjs'
 
 const EXE_NAMES = ['agent-desktop-win32-x64.exe', 'agent-desktop.exe', 'agent-desktop.cmd', 'agent-desktop']
 const MAX_STDIO = 8 * 1024 * 1024
@@ -126,7 +127,7 @@ export function resetBinaryCache() {
 // agent-desktop 会把状态写进状态根；没有显式指定时默认落在浮窗私有目录，
 // 避免默认路径的 DACL 检查直接报 PERM_DENIED。
 export function home() {
-	const dir = process.env.AGENT_DESKTOP_HOME || join(homedir(), '.dsh', 'skydive-private', 'agent-desktop')
+	const dir = process.env.AGENT_DESKTOP_HOME || join(dshHome, 'skydive-private', 'agent-desktop')
 	// 绝不预建目录：CLI 自己创建的状态根才带严格 DACL；由外部进程建出来的目录
 	// 会继承父目录 ACL，status 直接报 state_root_privacy.ok=false / PERM_DENIED。
 	return dir

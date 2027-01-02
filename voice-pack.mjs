@@ -7,6 +7,7 @@ import { createReadStream, createWriteStream } from 'node:fs'
 import { access, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { home as dshHome } from './home.mjs'
 
 // 打包后由 scripts/pack-voice.mjs 写入；改包时同步改这两行。
 export const VOICE_PACK = {
@@ -179,7 +180,7 @@ export async function ensureVoicePack(root, options = {}) {
   const python = join(root, 'voice', 'runtime', 'python.exe')
   if (!options.force && (await exists(python))) return { status: 'present' }
 
-  const privateDir = join(homedir(), '.dsh', 'skydive-private')
+  const privateDir = join(dshHome, 'skydive-private')
   await mkdir(privateDir, { recursive: true })
   const lock = join(privateDir, 'voice-pack.lock')
   let locked = true

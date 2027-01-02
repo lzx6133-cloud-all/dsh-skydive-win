@@ -4,6 +4,7 @@ import {createHash, randomUUID} from 'node:crypto'
 import {existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync} from 'node:fs'
 import {dirname, basename, join} from 'node:path'
 import {homedir} from 'node:os'
+import {home as dshHome} from './home.mjs'
 import {appKey,preferDesktopEntries} from './installed-apps.mjs'
 import distance from './vendor/js-levenshtein.cjs'
 
@@ -40,7 +41,7 @@ function sleep(ms,signal){
 export function applicationId(target) {
  return createHash('sha256').update(String(target).toLowerCase()).digest('hex').slice(0,12)
 }
-export function memoryFile(){return process.env.SKYDI_APP_MEMORY||join(homedir(),'.dsh','skydive-private','app-memory.json')}
+export function memoryFile(){return process.env.SKYDI_APP_MEMORY||join(dshHome,'skydive-private','app-memory.json')}
 function validMemory(doc){return doc&&typeof doc==='object'&&doc.version===1&&doc.users&&typeof doc.users==='object'?doc:null}
 let memoryCache=null
 function readMemory(){

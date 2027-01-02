@@ -6,6 +6,7 @@ import {statSync} from 'node:fs'
 import {homedir} from 'node:os'
 import {join} from 'node:path'
 import {fileURLToPath} from 'node:url'
+import {home as dshHome} from './home.mjs'
 
 const MAX_OUT = 8 * 1024 * 1024
 const servers = new Map()
@@ -38,7 +39,7 @@ function startServer(headed) {
 	const session = `skydive-${process.pid}-${++nextSession}`
 	const args = ['mcp', '--session', session, ...(headed ? ['--headed'] : [])]
 	// CLI 自己创建状态根才能拿到严格 DACL；这里不预建目录。默认落点与旧 CLI 相同。
-	const home = process.env.AGENT_DESKTOP_HOME || join(homedir(), '.dsh', 'skydive-private', 'agent-desktop')
+	const home = process.env.AGENT_DESKTOP_HOME || join(dshHome, 'skydive-private', 'agent-desktop')
 	const child = spawn(bin, args, {
 		env: {...desktopEnvironment(), AGENT_DESKTOP_HOME: home},
 		windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],

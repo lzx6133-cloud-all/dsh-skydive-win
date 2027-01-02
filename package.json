@@ -39,6 +39,8 @@
     "client.js",
     "config.mjs",
     "model-choice.mjs",
+    "model-store.mjs",
+    "home.mjs",
     "confirmation.mjs",
     "guide.mjs",
     "intent.mjs",

@@ -5,7 +5,7 @@ import {mkdtempSync, readFileSync, writeFileSync, existsSync, rmSync} from 'node
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {fileURLToPath} from 'node:url'
-import {normalizeModelChoice, readModelChoice, writeModelChoice} from '../model-choice.mjs'
+import {normalizeModelChoice, readModelChoice, readModelChoiceResult, writeModelChoice} from '../model-choice.mjs'
 
 const here=fileURLToPath(new URL('.',import.meta.url))
 let loaded
@@ -45,6 +45,8 @@ test('override file round-trips, survives BOM and clears to follow-main',()=>{
   assert.deepEqual(readModelChoice(file),{provider:'opencode-go',model:'deepseek-v4-pro'})
   writeFileSync(file,'{broken')
   assert.equal(readModelChoice(file),null)
+  assert.equal(readModelChoiceResult(file).ok,false)
+  assert.match(readModelChoiceResult(file).error,/JSON/)
   assert.equal(writeModelChoice(file,null),null)
   assert.equal(existsSync(file),false)
   assert.equal(writeModelChoice(file,null),null)

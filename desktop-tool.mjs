@@ -8,6 +8,7 @@ import {createRequire} from 'node:module'
 import {existsSync, statSync} from 'node:fs'
 import {basename, dirname, isAbsolute, join} from 'node:path'
 import {homedir} from 'node:os'
+import {home as dshHome} from './home.mjs'
 import * as ad from './agent-desktop.mjs'
 import {visualActions,pointerKinds} from './screen-session.mjs'
 import {planOpen,executeOpen} from './local-plan.mjs'
@@ -49,8 +50,8 @@ function candidateBases() {
 	bases.push(
 		join(local, 'Programs', 'DeepSeek Harness', 'resources', 'app', 'dsh', 'package.json'),
 		join(local, 'Programs', 'DeepSeek Harness', 'resources', 'app.asar', 'dsh', 'package.json'),
-		join(homedir(), '.dsh', 'profiles', 'desktop', 'package.json'),
-		join(homedir(), '.dsh', 'profiles', 'web', 'package.json'),
+		join(dshHome, 'profiles', 'desktop', 'package.json'),
+		join(dshHome, 'profiles', 'web', 'package.json'),
 		join(process.cwd(), 'package.json'),
 		import.meta.url
 	)
